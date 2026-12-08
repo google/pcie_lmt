@@ -145,6 +145,25 @@ test_specs: {
   eye_size: 0.050
 }
 ```
+Test spec for eye-size check (`eye_size` in UI/V or `eye_size_steps` in total
+steps across both sides; mutually exclusive on input):
+
+```
+test_specs: {
+  aspect: M_TIMING
+  receiver: R_RTD_C3
+  samples: 110
+  dwell: 10
+  error_limit: 10
+  eye_size_steps: 14  # or eye_size: 0.400
+}
+```
+
+On each tested lane's aligned `tspec`/`vspec`, `eye_size_steps` is always
+populated with the resolved integer step threshold. Lane results report
+`eye_width_steps` and `eye_height_steps` alongside `eye_width` and `eye_height`
+(left unset when no valid passing eye is measured).
+
 Test spec for pass-fail:
 
 ```

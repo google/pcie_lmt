@@ -19,6 +19,7 @@ package lanemargintest
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,17 +57,23 @@ type Lane struct {
 	speed      float64                // bps: Gen4:16E9, Gen5:32E9
 	lane       *lmtpb.LinkMargin_Lane // The lane result protobuf.
 	// The following are result messages under the lane protobuf.
-	param     *lmtpb.LinkMargin_Lane_Parameters
-	Vspec     *lmtpb.LinkMargin_TestSpec
-	Tspec     *lmtpb.LinkMargin_TestSpec
-	tsteps    []*lmtpb.LinkMargin_Lane_MarginPoint
-	vsteps    []*lmtpb.LinkMargin_Lane_MarginPoint
-	msg       string
-	Pass      bool            // This member exports the pass/fail status of the lane.
-	rxwg      *sync.WaitGroup // Wait for the receiver port.
-	linkwg    *sync.WaitGroup // Wait for all links.
-	eyeWidth  float32
-	eyeHeight float32
+	param          *lmtpb.LinkMargin_Lane_Parameters
+	Vspec          *lmtpb.LinkMargin_TestSpec
+	Tspec          *lmtpb.LinkMargin_TestSpec
+	tsteps         []*lmtpb.LinkMargin_Lane_MarginPoint
+	vsteps         []*lmtpb.LinkMargin_Lane_MarginPoint
+	msg            string
+	Pass           bool            // This member exports the pass/fail status of the lane.
+	rxwg           *sync.WaitGroup // Wait for the receiver port.
+	linkwg         *sync.WaitGroup // Wait for all links.
+	eyeWidth       float32
+	eyeHeight      float32
+	eyeWidthSteps  *uint32
+	eyeHeightSteps *uint32
+	// tSkipped and vSkipped report whether timing and voltage margining are skipped, which leaves
+	// eye_width and eye_height unset.
+	tSkipped bool
+	vSkipped bool
 	// OCP JSON message output
 	stepArtiOut *ocppb.OutputArtifact
 	mStepArti   *ocppb.TestStepArtifact
@@ -134,26 +141,68 @@ const (
 
 // This is a test config to distinguish between timing and voltage margining.
 type aspect struct {
-	VnotT       bool
-	spec        *lmtpb.LinkMargin_TestSpec
-	steps       uint32
-	maxOffset   float32
-	rate        uint32
-	indDir      bool // independent left/right or up/down
-	dirmask     uint16
-	mp          [2][2]*lmtpb.LinkMargin_Lane_MarginPoint // [Pos/Neg][Pass/Fail]
-	dwell       time.Duration
-	bitCount    float64
-	sps         float64
-	berThresh   float64
-	start       uint16
-	target      uint16
-	step        uint16
-	eyeScanMode bool
-	targetMode  bool
-	eyeSizeMode bool
-	untilFail   bool
-	errOutOK    bool
+	VnotT             bool
+	spec              *lmtpb.LinkMargin_TestSpec
+	steps             uint32
+	maxOffset         float32
+	rate              uint32
+	indDir            bool // independent left/right or up/down
+	dirmask           uint16
+	mp                [2][2]*lmtpb.LinkMargin_Lane_MarginPoint // [Pos/Neg][Pass/Fail]
+	dwell             time.Duration
+	bitCount          float64
+	sps               float64
+	berThresh         float64
+	start             uint16
+	target            uint16
+	step              uint16
+	eyeScanMode       bool
+	targetMode        bool
+	eyeSizeMode       bool
+	untilFail         bool
+	errOutOK          bool
+	reqSteps          uint32
+	skipEyeSizeMargin bool
+}
+
+// stepSize returns the physical size (UI or V) of one margining step.
+func (t *aspect) stepSize() float64 {
+	if t.steps == 0 {
+		return 0
+	}
+	return float64(t.maxOffset) / float64(t.steps)
+}
+
+// round6 rounds x to 6 decimal places using IEEE 754 round-half-to-even; FormatFloat output always parses.
+func round6(x float64) float64 {
+	r, _ := strconv.ParseFloat(strconv.FormatFloat(x, 'f', 6, 64), 64)
+	return r
+}
+
+// requiredSteps converts a physical eye_size threshold into the minimum number
+// of integer steps whose physical size rounds (at 6 decimals, half-to-even) to
+// at least eyeSize.
+func requiredSteps(eyeSize float32, step float64, maxSteps uint32) uint32 {
+	target := round6(float64(eyeSize))
+	if target <= 0 {
+		return 0
+	}
+	maxTotal := uint64(maxSteps) * 2
+	if step <= 0 {
+		return uint32(min(maxTotal+1, math.MaxUint32))
+	}
+	raw := float64(eyeSize) / step
+	if math.IsNaN(raw) || raw >= float64(math.MaxUint32) {
+		return math.MaxUint32
+	}
+	cand := uint64(math.Ceil(raw))
+	for cand > 0 && round6(float64(float32(float64(cand-1)*step))) >= target {
+		cand--
+	}
+	for cand <= maxTotal && round6(float64(float32(float64(cand)*step))) < target {
+		cand++
+	}
+	return uint32(min(cand, math.MaxUint32))
 }
 
 // MarginLane performs series of margining at steps.
@@ -355,13 +404,26 @@ func (ln *Lane) prepareMarginTests(msg *strings.Builder) []aspect {
 
 // testAspect executes one test from the list. It calls endTurn after each margin point.
 func (ln *Lane) testAspect(t *aspect, msg *strings.Builder, endTurn func()) error {
-	if t.spec.StartOffset == nil && t.spec.TargetOffset == nil && t.spec.EyeSize == nil {
+	if err := validateTestSpec(t.spec); err != nil {
+		return err
+	}
+	if t.spec.StartOffset == nil && t.spec.TargetOffset == nil &&
+		t.spec.EyeSize == nil && t.spec.EyeSizeSteps == nil {
 		log.Warningf("%s: Test spec is empty, skipping", ln.laneRepr())
 		return nil
 	}
 
 	ln.calculateDwellTime(t)
 	ln.determineMarginRange(t)
+	if t.skipEyeSizeMargin {
+		fmt.Fprintf(msg, "required eye_size_steps %d exceeds max capability %d | ", t.reqSteps, 2*uint64(t.steps))
+		if t.VnotT {
+			ln.vSkipped = true
+		} else {
+			ln.tSkipped = true
+		}
+		return nil
+	}
 	ln.setupLaneValidators(t)
 	err := ln.setErrLimit(t, msg)
 	if err != nil {
@@ -438,6 +500,7 @@ func (ln *Lane) determineMarginRange(t *aspect) {
 	t.target = 0
 	t.start = 0
 	t.step = 1
+	t.reqSteps, t.skipEyeSizeMargin = 0, false
 
 	if t.spec.Step != nil {
 		t.step = uint16(t.spec.GetStep())
@@ -448,22 +511,30 @@ func (ln *Lane) determineMarginRange(t *aspect) {
 	}
 
 	startWithoutTarget := t.spec.TargetOffset == nil && t.spec.StartOffset != nil
-	targetSmallerThanEye := t.spec.TargetOffset == nil ||
-		(float32(t.spec.GetTargetOffset())*2.0*t.maxOffset < t.spec.GetEyeSize()*float32(t.steps))
-
-	// eyeSizeMode when the eye size is specified and is greater than the target offset if specified,
-	// except StartOffset without TargetOffset.
-	if t.spec.EyeSize != nil && !startWithoutTarget && targetSmallerThanEye {
-		t.eyeSizeMode = true
-		t.errOutOK = true
-		t.start = uint16(math.Ceil(float64(t.spec.GetEyeSize() / t.maxOffset * float32(t.steps))))
-		if t.spec.TargetOffset != nil {
-			t.target = uint16(t.spec.GetTargetOffset())
-		} else {
-			t.target = 0
+	if t.spec.EyeSize != nil || t.spec.EyeSizeSteps != nil {
+		reqSteps := t.spec.GetEyeSizeSteps()
+		if t.spec.EyeSizeSteps == nil {
+			reqSteps = requiredSteps(t.spec.GetEyeSize(), t.stepSize(), t.steps)
 		}
-		log.V(1).Infof("%s: EyeSizeMode: size=%d steps, target=%d, step=%d", ln.laneRepr(), t.start, t.target, t.step)
-		return
+		t.spec.EyeSizeSteps = &reqSteps
+		t.reqSteps = reqSteps
+		if uint64(reqSteps) > 2*uint64(t.steps) || reqSteps > math.MaxUint16 {
+			log.Warningf("%s: required eye_size_steps %d exceeds max capability %d", ln.laneRepr(), reqSteps, 2*uint64(t.steps))
+			ln.Pass = false
+			if !startWithoutTarget || t.steps == 0 {
+				t.skipEyeSizeMargin = true
+				return
+			}
+		} else if !startWithoutTarget && (t.spec.TargetOffset == nil || uint64(t.spec.GetTargetOffset())*2 < uint64(t.reqSteps)) {
+			// eyeSizeMode when the eye size is specified and is greater than the target offset if specified,
+			// except StartOffset without TargetOffset.
+			t.eyeSizeMode = true
+			t.errOutOK = true
+			t.start = uint16(t.reqSteps)
+			t.target = uint16(t.spec.GetTargetOffset())
+			log.V(1).Infof("%s: EyeSizeMode: size=%d steps, target=%d, step=%d", ln.laneRepr(), t.start, t.target, t.step)
+			return
+		}
 	}
 
 	if t.spec.TargetOffset != nil {
@@ -613,6 +684,9 @@ func testEyeSize(t *aspect, margin marginFunc, msg *strings.Builder) {
 // or the target is margined. It records the passing point or the smallest failing point, and
 // returns the last margined offset and whether it passed.
 func scanInwards(t *aspect, margin marginFunc, side int, offset uint16, msg *strings.Builder) (uint16, bool) {
+	if t.steps > 0 && uint32(offset) > t.steps {
+		offset = uint16(t.steps)
+	}
 	var dir uint16
 	if side == neg {
 		dir = t.dirmask
@@ -683,41 +757,60 @@ func (ln *Lane) outputEyeMeasurement(t *aspect) {
 
 // outputEyeSizeArtifact streams an OCP artifact for the total eye width or height.
 func (ln *Lane) outputEyeSizeArtifact(m *ocppb.Measurement, t *aspect) {
-	var totalSize float32
-	if t.VnotT {
-		m.Name = fmt.Sprintf("LN=%02d;Eye-Height", ln.laneNumber)
-		m.Unit = fmt.Sprintf("Unit=V;BER=%.2E", t.berThresh)
-		if t.mp[pos][pass] != nil {
-			totalSize += t.mp[pos][pass].GetVoltage()
-		}
-		if t.mp[neg][pass] != nil {
-			totalSize += t.mp[neg][pass].GetVoltage()
-		}
-		ln.eyeHeight = totalSize
-	} else {
-		m.Name = fmt.Sprintf("LN=%02d;Eye-Width", ln.laneNumber)
-		m.Unit = fmt.Sprintf("Unit=UI;BER=%.2E", t.berThresh)
-		if t.mp[pos][pass] != nil {
-			totalSize += t.mp[pos][pass].GetPercentUi()
-		}
-		if t.mp[neg][pass] != nil {
-			totalSize += t.mp[neg][pass].GetPercentUi()
-		}
-		ln.eyeWidth = totalSize
+	posPass, negPass := t.mp[pos][pass], t.mp[neg][pass]
+	totalSteps := posPass.GetSteps() + negPass.GetSteps()
+	hasEyeSpec := t.spec.EyeSize != nil || t.spec.EyeSizeSteps != nil
+	hasValidEye := posPass != nil || negPass != nil
+	if hasEyeSpec && t.reqSteps == 0 && totalSteps == 0 {
+		hasValidEye = posPass != nil && negPass != nil
 	}
 
+	totalSize := float32(float64(totalSteps) * t.stepSize())
+	sizeField, stepsField := &ln.eyeWidth, &ln.eyeWidthSteps
+	eyeName, unit := "Eye-Width", "UI"
+	if t.VnotT {
+		sizeField, stepsField = &ln.eyeHeight, &ln.eyeHeightSteps
+		eyeName, unit = "Eye-Height", "V"
+	}
+	*sizeField = totalSize
+	if hasValidEye {
+		*stepsField = &totalSteps
+	}
+
+	m.Name = fmt.Sprintf("LN=%02d;%s", ln.laneNumber, eyeName)
+	m.Unit = fmt.Sprintf("Unit=%s;BER=%.2E", unit, t.berThresh)
 	m.Value = structpb.NewNumberValue(float64(totalSize))
+
+	if !hasEyeSpec {
+		outputArtifact(ln.stepArtiOut)
+		return
+	}
+	if !hasValidEye || totalSteps < t.reqSteps {
+		ln.Pass = false
+	}
 	if t.spec.EyeSize != nil {
-		if totalSize < t.spec.GetEyeSize() {
-			ln.Pass = false
+		thresh := float64(t.spec.GetEyeSize())
+		if step := t.stepSize(); step > 0 && uint64(t.reqSteps) <= 2*uint64(t.steps) {
+			thresh = min(thresh, float64(float32(float64(t.reqSteps)*step)))
 		}
+		// When !hasValidEye && reqSteps == 0, ln.Pass = false still emits Diagnosis_FAIL.
 		m.Validators = []*ocppb.Validator{{
 			Name:  "Eye Size Check",
 			Type:  ocppb.Validator_GREATER_THAN_OR_EQUAL,
-			Value: structpb.NewNumberValue(float64(t.spec.GetEyeSize())),
+			Value: structpb.NewNumberValue(thresh),
 		}}
-	} else {
-		m.Validators = nil
+		outputArtifact(ln.stepArtiOut)
+		return
 	}
+	outputArtifact(ln.stepArtiOut)
+
+	m.Name = fmt.Sprintf("LN=%02d;%s-Steps", ln.laneNumber, eyeName)
+	m.Unit = fmt.Sprintf("Unit=Steps;BER=%.2E", t.berThresh)
+	m.Value = structpb.NewNumberValue(float64(totalSteps))
+	m.Validators = []*ocppb.Validator{{
+		Name:  "Eye Size Steps Check",
+		Type:  ocppb.Validator_GREATER_THAN_OR_EQUAL,
+		Value: structpb.NewNumberValue(float64(t.reqSteps)),
+	}}
 	outputArtifact(ln.stepArtiOut)
 }

@@ -123,20 +123,26 @@ message LinkMargin {
 
     // Use Case 1: eye exploration, especially on an unknown new link.
     // From the start_offset, step outwards until either ERROR_OUT is seen or
-    // the target_offset, when specified, is reached. Checking the eye_size,
-    // if specified, is secondary.
+    // the target_offset, when specified, is reached. Checking the eye_size or
+    // eye_size_steps, if specified, is secondary.
     // Use Case 2: Target offset check, for quick pass/fail testing.
     // Only the target_offset is specified. The start_offset is not specified.
-    // The eye_size and step are ignored.
+    // The eye_size, eye_size_steps, and step are ignored.
     // Use Case 3: Eye size check, for quick off-centered eye size testing.
-    // The eye_size is specified. The start_offset is not specified.
-    // The target_offset, if specified, must be smaller than the eye_size / 2.
-    // It specifies the max allowable off-centeredness. The step specifies how
-    // much to shift the eye every time.
+    // Either eye_size or eye_size_steps is specified (mutually exclusive on
+    // input). The start_offset is not specified. The target_offset, if
+    // specified, must be smaller than the required eye size / 2. It specifies
+    // the max allowable off-centeredness. The step specifies how much to shift
+    // the eye every time.
     optional uint32 start_offset = 6;
     optional uint32 step = 7;
     optional uint32 target_offset = 8;
+    // Mutually exclusive with eye_size_steps on input.
     optional float eye_size = 10;
+    // Required total eye size in steps across both sides (mutually exclusive
+    // with eye_size on input). Always populated on aligned Lane.tspec /
+    // Lane.vspec when either eye_size or eye_size_steps is configured.
+    optional uint32 eye_size_steps = 11;
 
     // By default, all lanes on a port are tested.
     // For bring-up use case, margining can be tested only on a single lane.
@@ -208,5 +214,9 @@ message LinkMargin {
     optional string extra_info = 11;
     optional float eye_width = 12;   // eye width in UI (<= 2 * target_offset).
     optional float eye_height = 13;  // eye height in V (<= 2 * target_offset).
+    // Measured total eye width/height in steps across both sides (unset when
+    // no valid passing eye was measured).
+    optional uint32 eye_width_steps = 14;
+    optional uint32 eye_height_steps = 15;
   }
 }
