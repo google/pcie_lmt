@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -168,6 +169,9 @@ func ReadLinkMargin(fn string, isJSON bool) (*lmtpb.LinkMargin, error) {
 			return nil, err
 		}
 	}
+	if err := validateTestSpecs(cfg.GetTestSpecs()); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -216,6 +220,9 @@ func WriteResultPbtxt(outfn string) error {
 // It identifies links to be tested and tests them in parallel.
 func MarginLinks(cfg *lmtpb.LinkMargin) error {
 	if err := validateLinkTarget(cfg.GetLinkTarget()); err != nil {
+		return err
+	}
+	if err := validateTestSpecs(cfg.GetTestSpecs()); err != nil {
 		return err
 	}
 
@@ -429,6 +436,38 @@ func matchBDF(bdfs []string, d pci.PCIDevInfo) bool {
 		}
 	}
 	return false
+}
+
+// validateTestSpec validates that a TestSpec does not set both eye_size and
+// eye_size_steps, and that any configured eye_size or eye_size_steps value is
+// within valid bounds.
+func validateTestSpec(spec *lmtpb.LinkMargin_TestSpec) error {
+	if spec == nil {
+		return nil
+	}
+	if spec.EyeSize != nil && spec.EyeSizeSteps != nil {
+		return errors.New("test_spec cannot set both eye_size and eye_size_steps")
+	}
+	if spec.EyeSize != nil {
+		es := float64(*spec.EyeSize)
+		if math.IsNaN(es) || math.IsInf(es, 0) || es < 0 {
+			return fmt.Errorf("invalid eye_size %v: must be finite and >= 0", *spec.EyeSize)
+		}
+	}
+	if spec.EyeSizeSteps != nil && *spec.EyeSizeSteps > math.MaxUint16 {
+		return fmt.Errorf("invalid eye_size_steps %d: exceeds max %d", *spec.EyeSizeSteps, math.MaxUint16)
+	}
+	return nil
+}
+
+// validateTestSpecs validates all top-level test_specs in a LinkMargin config.
+func validateTestSpecs(specs []*lmtpb.LinkMargin_TestSpec) error {
+	for i, spec := range specs {
+		if err := validateTestSpec(spec); err != nil {
+			return fmt.Errorf("test_specs[%d]: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // validateLinkTarget returns an error if the link target sets no filter field
