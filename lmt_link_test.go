@@ -395,3 +395,40 @@ func TestDiagnoseLanes(t *testing.T) {
 		})
 	}
 }
+
+func TestGatherResultEyeSteps(t *testing.T) {
+	spec := &lmtpb.LinkMargin_TestSpec{EyeSizeSteps: proto.Uint32(10)}
+	testCases := []struct {
+		name       string
+		ln         *Lane
+		wantWSteps *uint32
+		wantHSteps *uint32
+	}{
+		{
+			name:       "both width and height steps populated",
+			ln:         &Lane{lane: &lmtpb.LinkMargin_Lane{}, Tspec: spec, Vspec: spec, eyeWidthSteps: proto.Uint32(14), eyeHeightSteps: proto.Uint32(62)},
+			wantWSteps: proto.Uint32(14),
+			wantHSteps: proto.Uint32(62),
+		},
+		{
+			name:       "zero steps populated when valid",
+			ln:         &Lane{lane: &lmtpb.LinkMargin_Lane{}, Tspec: spec, eyeWidthSteps: proto.Uint32(0)},
+			wantWSteps: proto.Uint32(0),
+		},
+		{
+			name: "unset when no valid passing eye",
+			ln:   &Lane{lane: &lmtpb.LinkMargin_Lane{}, Tspec: spec, Vspec: spec},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.ln.GatherResult()
+			if (got.EyeWidthSteps == nil) != (tc.wantWSteps == nil) || (got.EyeWidthSteps != nil && *got.EyeWidthSteps != *tc.wantWSteps) {
+				t.Errorf("EyeWidthSteps = %v, want %v", got.EyeWidthSteps, tc.wantWSteps)
+			}
+			if (got.EyeHeightSteps == nil) != (tc.wantHSteps == nil) || (got.EyeHeightSteps != nil && *got.EyeHeightSteps != *tc.wantHSteps) {
+				t.Errorf("EyeHeightSteps = %v, want %v", got.EyeHeightSteps, tc.wantHSteps)
+			}
+		})
+	}
+}
