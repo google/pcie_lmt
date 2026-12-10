@@ -15,12 +15,16 @@
 package lanemargintest
 
 import (
+	"bytes"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	ocppb "ocpdiag/results_go_proto"
 	lmtpb "lmt_go.proto"
 )
 
@@ -403,6 +407,289 @@ func TestMarginLaneTrace(t *testing.T) {
 			}
 			if !strings.Contains(ln.msg, tc.wantMsg) {
 				t.Errorf("MarginLane() message = %q, want it to contain %q", ln.msg, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestRequiredSteps(t *testing.T) {
+	testCases := []struct {
+		name      string
+		eyeSize   float32
+		maxOffset float32
+		steps     uint32
+		want      uint32
+	}{
+		{name: "rounded 6-decimal voltage 62 steps", eyeSize: 0.114815, maxOffset: 0.10, steps: 54, want: 62},
+		{name: "rounded 6-decimal timing 28 steps", eyeSize: 0.400000, maxOffset: 0.50, steps: 35, want: 28},
+		{name: "rounded 6-decimal 10 steps", eyeSize: 0.161290, maxOffset: 0.50, steps: 31, want: 10},
+		{name: "rounded 6-decimal 6 steps", eyeSize: 0.096774, maxOffset: 0.50, steps: 31, want: 6},
+		{name: "rounded 6-decimal 4 steps", eyeSize: 0.064516, maxOffset: 0.50, steps: 31, want: 4},
+		{name: "rounded 6-decimal 2 steps", eyeSize: 0.032258, maxOffset: 0.50, steps: 31, want: 2},
+		{name: "fractional step rounds up", eyeSize: 0.15, maxOffset: 0.50, steps: 31, want: 10},
+		{name: "half-to-even tie rounds down (1/128 = 0.0078125)", eyeSize: 0.007813, maxOffset: 0.25, steps: 32, want: 2},
+		{name: "half-to-even tie matches 0.007812", eyeSize: 0.007812, maxOffset: 0.25, steps: 32, want: 1},
+		{name: "half-to-even odd tie rounds up (3/128 = 0.0234375)", eyeSize: 0.023438, maxOffset: 0.25, steps: 32, want: 3},
+		{name: "zero eye_size", eyeSize: 0, maxOffset: 0.50, steps: 31, want: 0},
+		{name: "sub-epsilon eye_size rounds to zero", eyeSize: 1e-8, maxOffset: 0.50, steps: 31, want: 0},
+		{name: "zero step size exceeds max", eyeSize: 0.1, maxOffset: 0, steps: 10, want: 21},
+		{name: "huge eye_size saturates uint32", eyeSize: 1e30, maxOffset: 0.50, steps: 10, want: math.MaxUint32},
+		{name: "raw steps at uint32 max saturate", eyeSize: 1, maxOffset: 1, steps: math.MaxUint32, want: math.MaxUint32},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := aspect{maxOffset: tc.maxOffset, steps: tc.steps}
+			if got := requiredSteps(tc.eyeSize, a.stepSize(), tc.steps); got != tc.want {
+				t.Errorf("requiredSteps(%v, %v, %d) = %d, want %d", tc.eyeSize, a.stepSize(), tc.steps, got, tc.want)
+			}
+		})
+	}
+	if got := requiredSteps(1, 1/float64(math.MaxUint32-1), math.MaxUint32-1); got == math.MaxUint32 {
+		t.Errorf("requiredSteps(1, 1/(MaxUint32-1), MaxUint32-1) = %d, want < %d", got, uint32(math.MaxUint32))
+	}
+}
+
+func TestZeroStepsEyeSizeLaneFails(t *testing.T) {
+	f := newFakeLMR(map[uint32]laneEye{0: {}})
+	f.caps[RptNumTimingSteps] = 0
+	f.install(t)
+	ocp := captureOCP(t)
+	r := newFakeReceiver(1, false)
+	r.lanes[0].Tspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.4), ErrorLimit: 4}
+
+	r.marginLanes()
+	got := r.diagnoseLanes(true, 0, 0)
+
+	if len(got) != 1 || got[0].GetPass() || got[0].EyeWidth != nil {
+		t.Fatalf("diagnoseLanes() = %v, want 1 lane with pass=false and eye_width unset", got)
+	}
+	if !strings.Contains(got[0].GetExtraInfo(), "required eye_size steps 1 exceeds max capability 0") {
+		t.Errorf("diagnoseLanes() extra_info = %q, want 1 required step exceeding capability 0", got[0].GetExtraInfo())
+	}
+	if out := ocp(); !strings.Contains(out, "pcie_lmt-rx_ln-fail") || strings.Contains(out, "pcie-lane-execution-error") {
+		t.Errorf("OCP output = %s, want a FAIL diagnosis and no execution error", out)
+	}
+}
+
+func TestDetermineMarginRange(t *testing.T) {
+	testCases := []struct {
+		name       string
+		spec       *lmtpb.LinkMargin_TestSpec
+		steps      uint32
+		maxOffset  float32
+		wantMode   string // "eyesize", "target", "eyescan", "skip"
+		wantStart  uint16
+		wantTarget uint16
+		wantReq    uint32
+		wantPass   bool
+	}{
+		{"float eye_size 6-dec boundary", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.114815)}, 54, 0.1, "eyesize", 62, 0, 62, true},
+		{"target < reqSteps/2 enters eyesize", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.5), TargetOffset: proto.Uint32(4)}, 10, 0.5, "eyesize", 10, 4, 10, true},
+		{"target == reqSteps/2 enters target", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.5), TargetOffset: proto.Uint32(5)}, 10, 0.5, "target", 5, 5, 10, true},
+		{"reqSteps > 2*steps skips eyesize", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(1.05)}, 10, 0.5, "skip", 0, 0, 21, false},
+		{"reqSteps > 2*steps scans exploration", &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1), EyeSize: proto.Float32(1.25)}, 10, 0.5, "eyescan", 1, 10, 25, false},
+		{"startWithoutTarget with eye_size scans", &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1), EyeSize: proto.Float32(0.5)}, 10, 0.5, "eyescan", 1, 10, 10, true},
+		{"startWithoutTarget steps=0 skips", &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1), EyeSize: proto.Float32(0.4)}, 0, 0.5, "skip", 0, 0, 1, false},
+		{"target without eye_size resets reqSteps", &lmtpb.LinkMargin_TestSpec{TargetOffset: proto.Uint32(5)}, 10, 0.5, "target", 5, 5, 0, true},
+		{"empty spec enters no mode", &lmtpb.LinkMargin_TestSpec{}, 10, 0.5, "other", 0, 0, 0, true},
+		{"reqSteps > MaxUint16 within 2*steps skips", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.7)}, 50000, 0.5, "skip", 0, 0, 70000, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := &Lane{Pass: true}
+			a := &aspect{spec: proto.Clone(tc.spec).(*lmtpb.LinkMargin_TestSpec), steps: tc.steps, maxOffset: tc.maxOffset, reqSteps: 99, skipEyeSizeMargin: true}
+			ln.determineMarginRange(a)
+			gotMode := "other"
+			switch {
+			case a.skipEyeSizeMargin:
+				gotMode = "skip"
+			case a.eyeSizeMode:
+				gotMode = "eyesize"
+			case a.targetMode:
+				gotMode = "target"
+			case a.eyeScanMode:
+				gotMode = "eyescan"
+			}
+			if gotMode != tc.wantMode || a.start != tc.wantStart || a.target != tc.wantTarget || a.reqSteps != tc.wantReq || ln.Pass != tc.wantPass {
+				t.Errorf("determineMarginRange() = (%s, start=%d, target=%d, req=%d, pass=%t), want (%s, %d, %d, %d, %t)",
+					gotMode, a.start, a.target, a.reqSteps, ln.Pass, tc.wantMode, tc.wantStart, tc.wantTarget, tc.wantReq, tc.wantPass)
+			}
+			if a.errOutOK != (a.eyeSizeMode || a.eyeScanMode) {
+				t.Errorf("determineMarginRange() errOutOK = %t in %s mode, want ERROR_OUT allowed only in eyesize or eyescan mode", a.errOutOK, gotMode)
+			}
+		})
+	}
+}
+
+func TestEyeSizeClampAndOutOfBounds(t *testing.T) {
+	t.Run("scanInwards clamps neg and redo pos to lane steps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			passPos, passNeg func(uint16) bool
+			wantLog          []string
+		}{
+			{"neg start clamped", upTo(2), upTo(10), []string{"+8", "+6", "+4", "+2", "-10"}},
+			{"redo pos start clamped", upTo(10), upTo(3), []string{"+8", "-8", "-6", "-4", "-2", "+10"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a := aspect{indDir: true, eyeSizeMode: true, steps: 10, start: 16, step: 2, dirmask: TimingDirMask}
+				f := &fakeEye{t: t, passPos: tc.passPos, passNeg: tc.passNeg}
+				var msg strings.Builder
+				testEyeSize(&a, f.margin, &msg)
+				if !slices.Equal(f.log, tc.wantLog) {
+					t.Errorf("testEyeSize() margined %v, want %v", f.log, tc.wantLog)
+				}
+			})
+		}
+	})
+
+	t.Run("reqSteps > 2*steps fails without dropping lane", func(t *testing.T) {
+		f := newFakeLMR(map[uint32]laneEye{0: {tPos: upTo(10), tNeg: upTo(10)}})
+		f.install(t)
+		r := newFakeReceiver(1, false)
+		ln := r.lanes[0]
+		ln.Tspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(1.25), ErrorLimit: 4}
+		ln.Vspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(1.25), ErrorLimit: 4}
+		r.rxwg.Add(1)
+		if err := ln.MarginLane(); err != nil {
+			t.Fatalf("MarginLane() = %v, want nil", err)
+		}
+		if ln.lane == nil || ln.Pass {
+			t.Errorf("MarginLane() state: lane=%t Pass=%t, want true, false", ln.lane != nil, ln.Pass)
+		}
+		if !strings.Contains(ln.msg, " 25 exceeds max capability 20 | ") {
+			t.Errorf("MarginLane() message = %q, want 25 required steps exceeding capability 20", ln.msg)
+		}
+		if got := ln.GatherResult(); got.EyeWidth != nil || got.EyeHeight != nil {
+			t.Errorf("GatherResult() = (EyeWidth %v, EyeHeight %v), want both unset for skipped aspects", got.EyeWidth, got.EyeHeight)
+		}
+		if got := f.laneTrace(0); !slices.Equal(got, paramCmds) {
+			t.Errorf("MarginLane() trace = %q, want only paramCmds", got)
+		}
+	})
+
+	t.Run("reqSteps > 2*steps in marginInTurn keeps sibling lane healthy", func(t *testing.T) {
+		f := newFakeLMR(map[uint32]laneEye{0: {tPos: upTo(10), tNeg: upTo(10)}, 1: {tPos: upTo(10), tNeg: upTo(10), vPos: upTo(10), vNeg: upTo(10)}})
+		f.install(t)
+		ocp := captureOCP(t)
+		r := newFakeReceiver(2, false)
+		r.lanes[0].Tspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(1.25), ErrorLimit: 4}
+		r.lanes[1].Tspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.5), ErrorLimit: 4}
+		r.lanes[1].Vspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.5), ErrorLimit: 4}
+		r.marginLanes()
+		if r.lanes[0].lane == nil || r.lanes[0].Pass {
+			t.Errorf("lane 0: gathered=%t Pass=%t, want true, false", r.lanes[0].lane != nil, r.lanes[0].Pass)
+		}
+		if r.lanes[1].lane == nil || !r.lanes[1].Pass {
+			t.Errorf("lane 1: gathered=%t Pass=%t, want true, true", r.lanes[1].lane != nil, r.lanes[1].Pass)
+		}
+		if g0, g1 := r.lanes[0].GatherResult(), r.lanes[1].GatherResult(); g0.EyeWidth != nil || g1.EyeWidth == nil || g1.EyeHeight == nil {
+			t.Errorf("GatherResult(): lane 0 EyeWidth=%v, lane 1 (EyeWidth, EyeHeight)=(%v, %v), want nil, non-nil, non-nil", g0.EyeWidth, g1.EyeWidth, g1.EyeHeight)
+		}
+		if got := f.laneTrace(0); !slices.Equal(got, paramCmds) {
+			t.Errorf("lane 0 trace = %q, want only paramCmds", got)
+		}
+		if strings.Contains(ocp(), "pcie-lane-execution-error") {
+			t.Errorf("marginLanes() emitted unexpected execution error artifact: %s", ocp())
+		}
+	})
+
+	t.Run("MarginLane rejects negative eye_size", func(t *testing.T) {
+		f := newFakeLMR(map[uint32]laneEye{0: {}})
+		f.install(t)
+		r := newFakeReceiver(1, false)
+		r.lanes[0].Tspec = &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(-0.1)}
+		r.rxwg.Add(1)
+		if err := r.lanes[0].MarginLane(); err == nil || !strings.Contains(err.Error(), "invalid eye_size") {
+			t.Errorf("MarginLane() = %v, want invalid eye_size error", err)
+		}
+	})
+}
+
+func TestOutputEyeSizeArtifact(t *testing.T) {
+	mp := func(steps uint32) *lmtpb.LinkMargin_Lane_MarginPoint {
+		return &lmtpb.LinkMargin_Lane_MarginPoint{Steps: steps}
+	}
+	aliased5 := mp(5)
+	step62 := float64(float32(62.0 * (float64(float32(0.10)) / 54.0)))
+	eyeSpec := func(v float32) *lmtpb.LinkMargin_TestSpec {
+		return &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(v)}
+	}
+	testCases := []struct {
+		name         string
+		vNotT        bool
+		steps        uint32
+		maxOffset    float32
+		spec         *lmtpb.LinkMargin_TestSpec
+		reqSteps     uint32
+		posMP, negMP *lmtpb.LinkMargin_Lane_MarginPoint
+		wantPass     bool
+		wantName     string
+		wantVal      *float64
+		wantSize     float32
+	}{
+		{"float eye_size 6-dec boundary passes via integer steps", true, 54, 0.10, eyeSpec(0.114815), 62, mp(31), mp(31), true, "LN=00;Eye-Height", proto.Float64(step62), 0.11481482},
+		{"float eye_size fractional step keeps eye_size validator", false, 31, 0.50, eyeSpec(0.15), 10, mp(5), mp(5), true, "LN=00;Eye-Width", proto.Float64(float64(float32(0.15))), 0.16129032},
+		{"float eye_size fail", false, 10, 0.50, eyeSpec(0.50), 10, mp(4), mp(5), false, "LN=00;Eye-Width", proto.Float64(0.5), 0.45},
+		{"non-independent direction doubles aliased pass point", false, 10, 0.50, eyeSpec(0.50), 10, aliased5, aliased5, true, "LN=00;Eye-Width", proto.Float64(0.5), 0.5},
+		{"step-0 reqSteps=0 both pass", false, 10, 0.50, eyeSpec(0), 0, mp(0), mp(0), true, "LN=00;Eye-Width", proto.Float64(0), 0},
+		{"step-0 reqSteps=0 one side ERROR_OUT fails", false, 10, 0.50, eyeSpec(0), 0, mp(0), nil, false, "LN=00;Eye-Width", proto.Float64(0), 0},
+		{"eyeScanMode reqSteps=0 single-sided positive passes", false, 10, 0.50, &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1), EyeSize: proto.Float32(0)}, 0, mp(5), nil, true, "LN=00;Eye-Width", proto.Float64(0), 0.25},
+		{"reqSteps>0 off-centered single side passes", false, 10, 0.50, eyeSpec(0.50), 10, nil, mp(10), true, "LN=00;Eye-Width", proto.Float64(0.5), 0.5},
+		{"reqSteps>0 both ERROR_OUT fails", false, 10, 0.50, eyeSpec(0.50), 10, nil, nil, false, "LN=00;Eye-Width", proto.Float64(0.5), 0},
+		{"steps=0 keeps eye_size validator", false, 0, 0.50, eyeSpec(0.34), 1, nil, nil, false, "LN=00;Eye-Width", proto.Float64(float64(float32(0.34))), 0},
+		{"zero stepSize keeps eye_size validator", false, 10, 0, eyeSpec(0.34), 10, nil, nil, false, "LN=00;Eye-Width", proto.Float64(float64(float32(0.34))), 0},
+		{"reqSteps > 2*steps keeps eye_size validator", false, 10, 0.50, eyeSpec(1e30), math.MaxUint32, mp(5), mp(5), false, "LN=00;Eye-Width", proto.Float64(float64(float32(1e30))), 0.5},
+		{"reqSteps == 2*steps lowers validator", false, 3, 0.10, eyeSpec(0.2000004), 6, mp(3), mp(3), true, "LN=00;Eye-Width", proto.Float64(float64(float32(0.20))), 0.2},
+		{"eye scan without eye_size emits no validator", false, 10, 0.50, &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1)}, 0, mp(4), nil, true, "LN=00;Eye-Width", nil, 0.2},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ocp := captureOCP(t)
+			mStep := &ocppb.TestStepArtifact{}
+			ln := &Lane{Pass: true, rx: &receiver{hwinfo: fakeHWInfo}, mStepArti: mStep, stepArtiOut: &ocppb.OutputArtifact{Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: mStep}}}
+			a := &aspect{VnotT: tc.vNotT, steps: tc.steps, maxOffset: tc.maxOffset, spec: tc.spec, reqSteps: tc.reqSteps}
+			a.mp[pos][pass], a.mp[neg][pass] = tc.posMP, tc.negMP
+			m := &ocppb.Measurement{HardwareInfoId: fakeHWInfo}
+			mStep.Artifact = &ocppb.TestStepArtifact_Measurement{Measurement: m}
+
+			ln.outputEyeSizeArtifact(m, a)
+
+			if ln.Pass != tc.wantPass {
+				t.Errorf("Pass = %t, want %t", ln.Pass, tc.wantPass)
+			}
+			raw := bytes.TrimSpace([]byte(ocp()))
+			if len(raw) == 0 || bytes.Contains(raw, []byte("\n")) {
+				t.Fatalf("ocp() = %q, want 1 JSON line", raw)
+			}
+			arti := &ocppb.OutputArtifact{}
+			if err := protojson.Unmarshal(raw, arti); err != nil {
+				t.Fatalf("protojson.Unmarshal() failed: %v", err)
+			}
+			gotM := arti.GetTestStepArtifact().GetMeasurement()
+			if gotM.GetName() != tc.wantName {
+				t.Errorf("measurement name = %q, want %q", gotM.GetName(), tc.wantName)
+			}
+			size, unit := ln.eyeWidth, "Unit=UI;"
+			if tc.vNotT {
+				size, unit = ln.eyeHeight, "Unit=V;"
+			}
+			gotVal := gotM.GetValue().GetNumberValue()
+			if gotVal != float64(tc.wantSize) || size != tc.wantSize || !strings.HasPrefix(gotM.GetUnit(), unit) {
+				t.Errorf("measurement (value, unit) = (%v, %q), eye size = %v, want (%v, prefix %q)", gotVal, gotM.GetUnit(), size, tc.wantSize, unit)
+			}
+			vals := gotM.GetValidators()
+			if tc.wantVal == nil {
+				if len(vals) != 0 {
+					t.Errorf("got %d validators, want 0", len(vals))
+				}
+				return
+			}
+			if len(vals) != 1 || vals[0].GetType() != ocppb.Validator_GREATER_THAN_OR_EQUAL || vals[0].GetValue().GetNumberValue() != *tc.wantVal {
+				t.Fatalf("validators = %v, want 1 GREATER_THAN_OR_EQUAL %v", vals, *tc.wantVal)
+			}
+			if tc.wantPass && gotVal < *tc.wantVal {
+				t.Errorf("passing measurement value %v < validator %v", gotVal, *tc.wantVal)
 			}
 		})
 	}

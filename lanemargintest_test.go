@@ -15,6 +15,7 @@
 package lanemargintest
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -624,6 +625,69 @@ func TestOverrideUSPBDFsCopiesInput(t *testing.T) {
 	if got := cfg.GetLinkTarget().GetUspBdfs(); !slices.Equal(got, []string{"0000:38:00.0"}) {
 		t.Errorf("UspBdfs = %q after changing the input, want [\"0000:38:00.0\"]", got)
 	}
+}
+
+func TestValidateTestSpecs(t *testing.T) {
+	testCases := []struct {
+		name    string
+		specs   []*lmtpb.LinkMargin_TestSpec
+		wantErr string
+	}{
+		{"empty list", nil, ""},
+		{"nil element", []*lmtpb.LinkMargin_TestSpec{nil}, ""},
+		{"no eye_size", []*lmtpb.LinkMargin_TestSpec{{TargetOffset: proto.Uint32(4)}}, ""},
+		{"eye_size zero", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0)}}, ""},
+		{"eye_size positive", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0.4)}}, ""},
+		{"negative eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(-0.01)}}, "invalid eye_size"},
+		{"NaN eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.NaN()))}}, "invalid eye_size"},
+		{"positive Inf eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.Inf(1)))}}, "invalid eye_size"},
+		{"negative Inf eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.Inf(-1)))}}, "invalid eye_size"},
+		{"multi-spec index wrapping", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0.4)}, {EyeSize: proto.Float32(-0.1)}}, "test_specs[1]: invalid eye_size"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTestSpecs(tc.specs)
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("validateTestSpecs() = %v, want nil", err)
+			} else if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("validateTestSpecs() = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, content string
+		isJSON        bool
+	}{
+		{"ReadLinkMargin pbtxt rejects invalid eye_size", `test_specs: { eye_size: -0.1 }`, false},
+		{"ReadLinkMargin JSON rejects invalid eye_size", `{"test_specs": [{"eye_size": -0.1}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := filepath.Join(t.TempDir(), "spec")
+			if err := os.WriteFile(fn, []byte(tc.content), 0644); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+			if _, err := ReadLinkMargin(fn, tc.isJSON); err == nil || !strings.Contains(err.Error(), "test_specs[0]: invalid eye_size") {
+				t.Errorf("ReadLinkMargin(isJSON=%t) = %v, want invalid eye_size error", tc.isJSON, err)
+			}
+		})
+	}
+
+	t.Run("MarginLinks rejects invalid test_specs before PCI scan", func(t *testing.T) {
+		oldScan := pciScanDevices
+		t.Cleanup(func() { pciScanDevices = oldScan })
+		pciScanDevices = func() pci.Dev {
+			t.Error("MarginLinks() scanned PCI devices despite invalid test_specs")
+			return pci.Dev{}
+		}
+		cfg := &lmtpb.LinkMargin{
+			LinkTarget: &lmtpb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+			TestSpecs:  []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(-0.1)}},
+		}
+		if err := MarginLinks(cfg); err == nil || !strings.Contains(err.Error(), "invalid eye_size") {
+			t.Errorf("MarginLinks() = %v, want invalid eye_size error", err)
+		}
+	})
 }
 
 func TestGetLinksSkipsUnlistedUSP(t *testing.T) {

@@ -342,12 +342,16 @@ func (ln *Lane) GatherResult() *lmtpb.LinkMargin_Lane {
 	if ln.Tspec != nil {
 		ln.lane.Tspec = ln.Tspec
 		ln.lane.TimingMargins = ln.tsteps
-		ln.lane.EyeWidth = &ln.eyeWidth
+		if !ln.tSkipped {
+			ln.lane.EyeWidth = &ln.eyeWidth
+		}
 	}
 	if ln.Vspec != nil {
 		ln.lane.Vspec = ln.Vspec
 		ln.lane.VoltageMargins = ln.vsteps
-		ln.lane.EyeHeight = &ln.eyeHeight
+		if !ln.vSkipped {
+			ln.lane.EyeHeight = &ln.eyeHeight
+		}
 	}
 	ln.lane.LaneParameter = ln.param
 	ln.lane.ExtraInfo = &ln.msg
