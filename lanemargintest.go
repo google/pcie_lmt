@@ -21,14 +21,6 @@ package lanemargintest
 // MarginLinks() enlists the PCIe links, and tests each link independently and in parallel.
 // WriteResultPbtxt() dumps out all the readings.
 
-/*
-// The Cgo import here is only for using pciutils constants.
-#include "lib/header.h"
-*/
-import (
-	"C"
-)
-
 import (
 	"encoding/json"
 	"errors"
@@ -348,10 +340,10 @@ func ocpTestRunStart(cfg *lmtpb.LinkMargin) {
 		dutInfo.HardwareInfos = append(dutInfo.HardwareInfos, hwInfo)
 
 		// Reads if retimer presents
-		addr := lt.dsp.pcieCapOffset + C.PCI_EXP_LNKSTA2
+		addr := lt.dsp.pcieCapOffset + pci.ExpLnkSta2
 		val := pci.ReadWord(lt.dsp.dev, addr)
-		retimer0 := (val & C.PCI_EXP_LINKSTA2_RETIMER) != 0
-		retimer1 := (val & C.PCI_EXP_LINKSTA2_2RETIMERS) != 0
+		retimer0 := (val & pci.ExpLnkSta2Retimer) != 0
+		retimer1 := (val & pci.ExpLnkSta2TwoRetimers) != 0
 		if retimer0 {
 			hwInfo = &ocppb.HardwareInfo{
 				HardwareInfoId: "BDF=" + lt.dsp.dev.BDFString() + ";RX=" + strings.TrimPrefix(lmtpb.LinkMargin_ReceiverEnum(2).String(), "R_"),
@@ -534,9 +526,9 @@ func getLinks(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
 				// is to be excluded from testing.
 				continue
 			} else {
-				portType := pci.ReadWord(dev, offset+C.PCI_EXP_FLAGS) & C.PCI_EXP_FLAGS_TYPE
+				portType := pci.ReadWord(dev, offset+pci.ExpFlags) & pci.ExpFlagsTypeMask
 				portType = portType >> 4
-				if portType != C.PCI_EXP_TYPE_ENDPOINT && portType != C.PCI_EXP_TYPE_UPSTREAM {
+				if portType != pci.ExpTypeEndpoint && portType != pci.ExpTypeUpstream {
 					continue
 				}
 			}
@@ -592,10 +584,10 @@ func getLinks(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
 					lt.testReady = false
 					msg.WriteString(fmt.Sprintf("Error: %s: %s | ", bdf, err.Error()))
 				} else {
-					addr := p.pcieCapOffset + C.PCI_EXP_LNKSTA
+					addr := p.pcieCapOffset + pci.ExpLnkSta
 					val := pci.ReadWord(p.dev, addr)
-					p.width = uint32((val & C.PCI_EXP_LNKSTA_WIDTH) >> LinkStatusWidthPos)
-					p.gen = uint32(val & C.PCI_EXP_LNKSTA_SPEED)
+					p.width = uint32((val & pci.ExpLnkStaWidthMask) >> LinkStatusWidthPos)
+					p.gen = uint32(val & pci.ExpLnkStaSpeedMask)
 					msg.WriteString(fmt.Sprintf(
 						"Info: %s: PCIEXP CAP offset=%x; PCI_EXP_LNKSTA_WIDTH=%d; PCI_EXP_LNKSTA_SPEED=%d  | ",
 						bdf, p.pcieCapOffset, p.width, p.gen))
@@ -631,8 +623,8 @@ func getLinks(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
 	return lts, nil
 }
 
-// getLMRcapability scans the PCI capability linked list for LMR capability.
-// pciutils/ls-ecaps.c
+// getLMRcapability scans the PCIe extended capability linked list for LMR capability.
+// See PCI Express Base Specification, Rev. 6.4, Section 7.6.1.
 func (p *port) getLMRcapability() (int32, error) {
 	const (
 		ConfigSpace     = 0x1000
@@ -654,7 +646,7 @@ func (p *port) getLMRcapability() (int32, error) {
 		if hdr == 0 {
 			break
 		}
-		if (hdr & CapabilityMask) == C.PCI_EXT_CAP_ID_LMR {
+		if (hdr & CapabilityMask) == pci.ExtCapIDLMR {
 			return addr, nil
 		}
 		been[addr] = true
@@ -667,11 +659,11 @@ func (p *port) getLMRcapability() (int32, error) {
 }
 
 // getPcieCapOffset scans the PCI capability linked list for PCIe CAP.
-// Refers to pciutils/ls-caps.c
+// See PCI Express Base Specification, Rev. 6.4, Section 7.5.1.1.11.
 func getPcieCapOffset(dev pci.Dev) (int32, error) {
 	const (
 		ConfigSpace     = 0x100 // The base config space is 256B.
-		CapabilityStart = C.PCI_CAPABILITY_LIST
+		CapabilityStart = pci.RegCapPtr
 		CapabilityMask  = 0x00FF
 		AddrMask        = 0x00FC
 		NextPos         = 8
@@ -686,7 +678,7 @@ func getPcieCapOffset(dev pci.Dev) (int32, error) {
 		if hdr == 0xFFFF {
 			return 0, fmt.Errorf("Capability chain broken at 0x%x on device %s (read 0xFFFF)", addr, dev.BDFString())
 		}
-		if (hdr & CapabilityMask) == C.PCI_CAP_ID_EXP {
+		if (hdr & CapabilityMask) == pci.CapIDExp {
 			return addr, nil
 		}
 		been[addr] = true

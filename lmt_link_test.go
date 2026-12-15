@@ -33,8 +33,8 @@ import (
 
 func TestCreateReceiver(t *testing.T) {
 	const (
-		retimer   = 0x0040 // PCI_EXP_LINKSTA2_RETIMER
-		retimers2 = 0x0080 // PCI_EXP_LINKSTA2_2RETIMERS
+		retimer   = 0x0040 // pci.ExpLnkSta2Retimer
+		retimers2 = 0x0080 // pci.ExpLnkSta2TwoRetimers
 	)
 	testCases := []struct {
 		name    string

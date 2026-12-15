@@ -16,14 +16,6 @@ package lanemargintest
 
 // Link-level procedures, including parallel lane margining and synchronizaiton.
 
-/*
-// The Cgo import here is only for using pciutils constants.
-#include "lib/header.h"
-*/
-import (
-	"C"
-)
-
 import (
 	"fmt"
 	"slices"
@@ -51,7 +43,7 @@ func (lt *linktest) marginLink() {
 	// Collects only those lanes to be tested in an array slice.
 	cfg := lt.pb
 	// Reads if retimer presents
-	addr := lt.dsp.pcieCapOffset + C.PCI_EXP_LNKSTA2
+	addr := lt.dsp.pcieCapOffset + pci.ExpLnkSta2
 	val := readWord(lt.dsp.dev, addr)
 	// Receiver ports and lanes initialization
 	for i := range lt.allRx {
@@ -127,10 +119,10 @@ func (lt *linktest) marginLink() {
 		r.marginLanes()
 
 		// Checks if the link is still at the same width and speed.
-		addr := r.port.pcieCapOffset + C.PCI_EXP_LNKSTA
+		addr := r.port.pcieCapOffset + pci.ExpLnkSta
 		val := pci.ReadWord(r.port.dev, addr)
-		width := uint32((val & C.PCI_EXP_LNKSTA_WIDTH) >> LinkStatusWidthPos)
-		gen := uint32(val & C.PCI_EXP_LNKSTA_SPEED)
+		width := uint32((val & pci.ExpLnkStaWidthMask) >> LinkStatusWidthPos)
+		gen := uint32(val & pci.ExpLnkStaSpeedMask)
 
 		if width != r.port.width || gen != r.port.gen {
 			linkcheck = false
@@ -206,8 +198,8 @@ func (lt *linktest) marginLink() {
 // It returns nil for the broadcast and reserved receiver numbers, and for the receivers
 // of an absent retimer.
 func createReceiver(lt *linktest, rxEnum lmtpb.LinkMargin_ReceiverEnum, dspLnkSta2 uint16) *receiver {
-	retimer0 := (dspLnkSta2 & C.PCI_EXP_LINKSTA2_RETIMER) != 0
-	retimer1 := (dspLnkSta2 & C.PCI_EXP_LINKSTA2_2RETIMERS) != 0
+	retimer0 := (dspLnkSta2 & pci.ExpLnkSta2Retimer) != 0
+	retimer1 := (dspLnkSta2 & pci.ExpLnkSta2TwoRetimers) != 0
 	// The index corresponds to the receiver number, where 0 is for broadcasting. not an actual
 	// receiver point. Only 1 to 6 are valid
 	if rxEnum == lmtpb.LinkMargin_R_BROADCAST0 ||
@@ -370,17 +362,17 @@ func (ln *Lane) GatherResult() *lmtpb.LinkMargin_Lane {
 // the Hardware Autonomous Width Disable, and clears the ASPM control.
 func (lt *linktest) prepLink() {
 	for _, p := range [2]*port{lt.dsp, lt.usp} {
-		addr := p.pcieCapOffset + C.PCI_EXP_LNKCTL
+		addr := p.pcieCapOffset + pci.ExpLnkCtl
 		val := pci.ReadWord(p.dev, addr)
-		p.hawd = (val & C.PCI_EXP_LNKCTL_HWAUTWD) != 0
-		val = val | C.PCI_EXP_LNKCTL_HWAUTWD
-		val = val &^ C.PCI_EXP_LNKCTL_ASPM
+		p.hawd = (val & pci.ExpLnkCtlHWAutWD) != 0
+		val = val | pci.ExpLnkCtlHWAutWD
+		val = val &^ pci.ExpLnkCtlASPMMask
 		pci.WriteWord(p.dev, addr, val)
 
-		addr = p.pcieCapOffset + C.PCI_EXP_LNKCTL2
+		addr = p.pcieCapOffset + pci.ExpLnkCtl2
 		val = pci.ReadWord(p.dev, addr)
-		p.hasd = (val & C.PCI_EXP_LNKCTL2_SPEED_DIS) != 0
-		val = val | C.PCI_EXP_LNKCTL2_SPEED_DIS
+		p.hasd = (val & pci.ExpLnkCtl2SpeedDis) != 0
+		val = val | pci.ExpLnkCtl2SpeedDis
 		pci.WriteWord(p.dev, addr, val)
 	}
 }
@@ -392,21 +384,21 @@ func (lt *linktest) prepLink() {
 // Disable bit must be restored to the previously saved values.
 func (lt *linktest) restoreLink() {
 	for _, p := range [2]*port{lt.dsp, lt.usp} {
-		addr := p.pcieCapOffset + C.PCI_EXP_LNKCTL
+		addr := p.pcieCapOffset + pci.ExpLnkCtl
 		val := pci.ReadWord(p.dev, addr)
 		if p.hawd {
-			val = val | C.PCI_EXP_LNKCTL_HWAUTWD
+			val = val | pci.ExpLnkCtlHWAutWD
 		} else {
-			val = val &^ C.PCI_EXP_LNKCTL_HWAUTWD
+			val = val &^ pci.ExpLnkCtlHWAutWD
 		}
 		pci.WriteWord(p.dev, addr, val)
 
-		addr = p.pcieCapOffset + C.PCI_EXP_LNKCTL2
+		addr = p.pcieCapOffset + pci.ExpLnkCtl2
 		val = pci.ReadWord(p.dev, addr)
 		if p.hasd {
-			val = val | C.PCI_EXP_LNKCTL2_SPEED_DIS
+			val = val | pci.ExpLnkCtl2SpeedDis
 		} else {
-			val = val &^ C.PCI_EXP_LNKCTL2_SPEED_DIS
+			val = val &^ pci.ExpLnkCtl2SpeedDis
 		}
 		pci.WriteWord(p.dev, addr, val)
 	}

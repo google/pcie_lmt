@@ -53,10 +53,6 @@ go_library(
         "lmt_scheduler.go",
         "lmt_tally.go",
     ],
-    cdeps = [
-        "@pciutils//:libpci",
-    ],
-    cgo = 1,
     importpath = "local/lanemargintest",
     deps = [
         ":lmt_go_proto",
@@ -111,7 +107,10 @@ go_binary(
 
 go_library(
     name = "pciutils",
-    srcs = ["pciutils.go"],
+    srcs = [
+        "pci_regs.go",
+        "pciutils.go",
+    ],
     cdeps = [
         "@pciutils//:libpci",
     ],

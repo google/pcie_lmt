@@ -159,3 +159,24 @@ func TestBDFString(t *testing.T) {
 		})
 	}
 }
+
+func TestExpLnkCap2Speed(t *testing.T) {
+	testCases := []struct {
+		name    string
+		lnkcap2 uint32
+		want    uint32
+	}{
+		{name: "zero", lnkcap2: 0x0, want: 0x0},
+		{name: "ignores bit 0 and bits 8+", lnkcap2: 0xffffff01, want: 0x0},
+		{name: "gen1 through gen5", lnkcap2: 0x0000003e, want: 0x1f},
+		{name: "all 7 speed bits set", lnkcap2: 0x000000fe, want: 0x7f},
+		{name: "mixed surrounding bits", lnkcap2: 0xabcd007f, want: 0x3f},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExpLnkCap2Speed(tc.lnkcap2); got != tc.want {
+				t.Errorf("ExpLnkCap2Speed(0x%08x) = 0x%x, want 0x%x", tc.lnkcap2, got, tc.want)
+			}
+		})
+	}
+}

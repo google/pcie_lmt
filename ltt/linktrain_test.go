@@ -1245,8 +1245,8 @@ func TestGetPCIeCapOffset(t *testing.T) {
 	}()
 
 	const (
-		capListAddr = 0x34 // C.PCI_CAPABILITY_LIST
-		capIDExp    = 0x10 // C.PCI_CAP_ID_EXP
+		capListAddr = 0x34 // pci.RegCapPtr
+		capIDExp    = 0x10 // pci.CapIDExp
 	)
 	testCases := []struct {
 		name string
@@ -1412,7 +1412,7 @@ func TestMatchTestTarget(t *testing.T) {
 
 	t.Run("root port type is skipped", func(t *testing.T) {
 		getPCIeCapOffset = func(pci.Dev) (int32, *TrainError) { return 0x40, nil }
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0x4 << 4 } // PCI_EXP_TYPE_ROOT_PORT
+		pciReadWord = func(pci.Dev, int32) uint16 { return 0x4 << 4 } // Root Port (PCIe Device/Port Type 0x4)
 		if got, err := matchTestTarget(pf0Dev, &pb.LinkTrain{}); got != nil || err != nil {
 			t.Errorf("matchTestTarget() = (%v, %v), want (nil, nil)", got, err)
 		}
@@ -1420,7 +1420,7 @@ func TestMatchTestTarget(t *testing.T) {
 
 	t.Run("internal switch bridge 0x06:0x80 is skipped", func(t *testing.T) {
 		getPCIeCapOffset = func(pci.Dev) (int32, *TrainError) { return 0x40, nil }
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0x5 << 4 } // PCI_EXP_TYPE_UPSTREAM
+		pciReadWord = func(pci.Dev, int32) uint16 { return 0x5 << 4 } // pci.ExpTypeUpstream
 		pciReadByte = func(_ pci.Dev, addr int32) uint8 {
 			if addr == 0x0B {
 				return 0x06
@@ -1434,7 +1434,7 @@ func TestMatchTestTarget(t *testing.T) {
 
 	t.Run("FindDSP error is propagated", func(t *testing.T) {
 		getPCIeCapOffset = func(pci.Dev) (int32, *TrainError) { return 0x40, nil }
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0 } // PCI_EXP_TYPE_ENDPOINT
+		pciReadWord = func(pci.Dev, int32) uint16 { return 0 } // pci.ExpTypeEndpoint
 		pciReadByte = func(pci.Dev, int32) uint8 { return 0 }
 		findDSP = func(pci.Dev) (pci.Dev, error) { return pci.Dev{}, errors.New("no dsp") }
 		if got, err := matchTestTarget(pf0Dev, &pb.LinkTrain{}); err == nil || got != nil {
@@ -1767,6 +1767,8 @@ func TestRetrainHandshake(t *testing.T) {
 			case dspCap + offLnkCtl:
 				if val&lnkCtlRetrain != 0 {
 					retrainTriggered = true
+				} else {
+					t.Errorf("retrainWithEQ() unexpected Link Control write 0x%04x when BWMIE=0", val)
 				}
 			}
 		}
@@ -1904,6 +1906,7 @@ func TestRetrainHandshake(t *testing.T) {
 		saveHooks(t)
 
 		disabled := false
+		disabledStaPolls := 0
 		pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 			switch addr {
 			case dspCap + offLnkCtl:
@@ -1913,6 +1916,10 @@ func TestRetrainHandshake(t *testing.T) {
 				return 0
 			case dspCap + offLnkSta:
 				if disabled {
+					disabledStaPolls++
+					if disabledStaPolls == 1 {
+						return lnkStaDLAct
+					}
 					return 0
 				}
 				return lnkStaDLAct | lnkStaSpeedGen5
@@ -1940,7 +1947,93 @@ func TestRetrainHandshake(t *testing.T) {
 		if elapsed := time.Since(start); elapsed < lt.linkUpStableDelay {
 			t.Errorf("reenable() took %v, want >= linkUpStableDelay (%v)", elapsed, lt.linkUpStableDelay)
 		}
+		if disabledStaPolls < 2 {
+			t.Errorf("reenable() polled DSP Link Status %d times while disabled, want >= 2", disabledStaPolls)
+		}
 	})
+
+	t.Run("secondaryBusReset toggles SBR while preserving other Bridge Control bits", func(t *testing.T) {
+		const (
+			regBridgeCtl      = int32(0x3e)
+			bridgeCtlBusReset = uint16(0x0040)
+		)
+		origTeardown := Teardownwait
+		Teardownwait = 0
+		t.Cleanup(func() { Teardownwait = origTeardown })
+		testCases := []struct {
+			name                string
+			orig                uint16
+			stuckLow, stuckHigh uint16
+			wantWrites          []uint16
+			wantReads           int
+			wantErr             bool
+		}{
+			{name: "sets and clears SBR", orig: 0x0002, wantWrites: []uint16{0x0042, 0x0002}, wantReads: 3},
+			{name: "clears already-set SBR", orig: 0x0043, wantWrites: []uint16{0x0043, 0x0003}, wantReads: 3},
+			{name: "fails if SBR stays low", orig: 0x0003, stuckLow: bridgeCtlBusReset, wantWrites: []uint16{0x0043}, wantReads: 2, wantErr: true},
+			{name: "fails if SBR stays high", orig: 0x0003, stuckHigh: bridgeCtlBusReset, wantWrites: []uint16{0x0043, 0x0003}, wantReads: 3, wantErr: true},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				saveHooks(t)
+				bridgeCtl, bridgeReads := tc.orig, 0
+				var bridgeWrites []uint16
+				pciReadWord = func(_ pci.Dev, addr int32) uint16 {
+					switch addr {
+					case regBridgeCtl:
+						bridgeReads++
+						return bridgeCtl
+					case dspCap + offLnkSta, uspCap + offLnkSta:
+						return lnkStaDLAct | lnkStaSpeedGen5
+					default:
+						return 0
+					}
+				}
+				pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
+					if addr != regBridgeCtl {
+						t.Errorf("unexpected pciWriteWord(0x%x, 0x%04x)", addr, val)
+						return
+					}
+					bridgeWrites = append(bridgeWrites, val)
+					bridgeCtl = (val &^ tc.stuckLow) | tc.stuckHigh
+				}
+				err := newLinktest().secondaryBusReset()
+				var te *TrainError
+				if tc.wantErr {
+					if !errors.As(err, &te) || te.Code != ErrSetSBRFailed {
+						t.Fatalf("secondaryBusReset() error = %v, want ErrSetSBRFailed", err)
+					}
+				} else if err != nil {
+					t.Fatalf("secondaryBusReset() unexpected error: %v", err)
+				}
+				if !slices.Equal(bridgeWrites, tc.wantWrites) {
+					t.Errorf("secondaryBusReset() Bridge Control writes = %#04x, want %#04x", bridgeWrites, tc.wantWrites)
+				}
+				if bridgeReads != tc.wantReads {
+					t.Errorf("secondaryBusReset() read Bridge Control %d times, want %d", bridgeReads, tc.wantReads)
+				}
+			})
+		}
+	})
+}
+
+func TestLinkNotUpReasons(t *testing.T) {
+	testCases := []struct {
+		name   string
+		dspSta uint16
+		want   []string
+	}{
+		{name: "link up", dspSta: pci.ExpLnkStaDLActive | 5},
+		{name: "stuck in training", dspSta: pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, want: []string{"stuck in training"}},
+		{name: "data link not active", dspSta: 5, want: []string{"data link not active"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := linkNotUpReasons(linkUpState{dsplnksta: tc.dspSta, usplnksta: 5}, 5); !slices.Equal(got, tc.want) {
+				t.Errorf("linkNotUpReasons(0x%04x) = %v, want %v", tc.dspSta, got, tc.want)
+			}
+		})
+	}
 }
 
 // TestIsUnreachableRead covers the all-ones classification per field width. The UINT64 case must
@@ -2229,6 +2322,7 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 				f.otherWrites = append(f.otherWrites, addr)
 				return
 			}
+			f.lnkctl = val &^ fakeLnkCtlRetr
 			f.retrains++
 			if f.dropOnRetrain {
 				f.down = true
@@ -2299,6 +2393,9 @@ func TestSpeedStep(t *testing.T) {
 		if !slices.Equal(f.tlsWrites, wantTLS) {
 			t.Errorf("speedStep() Link Control 2 writes = %#04x, want %#04x", f.tlsWrites, wantTLS)
 		}
+		if f.lnkctl != 0x0040 {
+			t.Errorf("speedStep() left Link Control = %#04x, want the original 0x0040", f.lnkctl)
+		}
 		if f.retrains != 4 {
 			t.Errorf("speedStep() issued %d retrains, want 4 (one per step, none to restore)", f.retrains)
 		}
@@ -2336,6 +2433,9 @@ func TestSpeedStep(t *testing.T) {
 		}
 		if !strings.Contains(te.Message, "DSP speed 0x1, want 0x3") {
 			t.Errorf("speedStep() error message = %q, want it to name the speed mismatch", te.Message)
+		}
+		if f.lnkctl != 0x0040 {
+			t.Errorf("speedStep() left Link Control = %#04x, want the original 0x0040", f.lnkctl)
 		}
 		if f.lnkctl2 != 0x0025 {
 			t.Errorf("speedStep() left Link Control 2 = %#04x, want the original 0x0025", f.lnkctl2)

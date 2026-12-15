@@ -39,10 +39,6 @@ go_library(
         "trainerror.go",
         "trainpolling.go",
     ],
-    cdeps = [
-        "@pciutils//:libpci",
-    ],
-    cgo = 1,
     importpath = "local/linktrain",
     deps = [
         ":ltt_go_proto",

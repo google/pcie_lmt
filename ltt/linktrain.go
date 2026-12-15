@@ -18,21 +18,8 @@
 // The upstream port (USP) and config registers are specified in a linktrain.proto
 // The results are also logged as a linktrain.proto per USP.
 // Currently this test only supports Secondary Bus Reset (Hot Reset).
-// //third_party/pciutils:libpci is used for PCI config access.
+// Package pciutils is used for PCI configuration space access.
 package linktrain
-
-/*
- #include <stdint.h>
- #include <stdlib.h>
- #include "lib/pci.h"
- #include "lib/header.h"
-
- // lnkcap2Speed wraps the function-like PCI_EXP_LNKCAP2_SPEED macro, which cgo cannot call.
- static inline uint32_t lnkcap2Speed(uint32_t lnkcap2) { return PCI_EXP_LNKCAP2_SPEED(lnkcap2); }
-*/
-import (
-	"C"
-)
 
 import (
 	"errors"
@@ -184,11 +171,11 @@ func (lt *Linktest) retrainWithEQ() error {
 
 // retrainLink executes the PCIe Base Specification Link Retrain handshake (optionally requesting
 // Link Equalization first):
-//  1. Wait for Link Training (PCI_EXP_LNKSTA_TRAIN) to be 0b before writing control bits.
-//  2. Clear Link Bandwidth Management Status (PCI_EXP_LNKSTA_BWMGMT, RW1C) when Link Bandwidth
-//     Notification Capability (PCI_EXP_LNKCAP_LBNC) is supported on the Downstream Port.
-//  3. Optionally set Perform Equalization (PCI_SEC_LNKCTL3_PERFORM_LINK_EQU) in Link Control 3.
-//  4. Set Retrain Link (PCI_EXP_LNKCTL_RETRAIN) in Link Control.
+//  1. Wait for Link Training (pci.ExpLnkStaTrain) to be 0b before writing control bits.
+//  2. Clear Link Bandwidth Management Status (pci.ExpLnkStaBWMgmt, RW1C) when Link Bandwidth
+//     Notification Capability (pci.ExpLnkCapLBNC) is supported on the Downstream Port.
+//  3. Optionally set Perform Equalization (pci.SecLnkCtl3PerformEQ) in Link Control 3.
+//  4. Set Retrain Link (pci.ExpLnkCtlRetrain) in Link Control.
 //  5. Poll until hardware signals Recovery completion (BWMGMT == 1b when LBNC is supported,
 //     Link Training == 0b, DL_Active == 1b, and USP/DSP link speeds >= pre-retrain speed).
 func (lt *Linktest) retrainLink(withEQ bool) error {
@@ -197,7 +184,7 @@ func (lt *Linktest) retrainLink(withEQ bool) error {
 	var secOffset int32
 	if withEQ {
 		var err error
-		secOffset, err = pciFindCapability(dsp, uint16(C.PCI_EXT_CAP_ID_SECPCI), uint32(C.PCI_CAP_EXTENDED))
+		secOffset, err = pciFindCapability(dsp, pci.ExtCapIDSecPCIE, pci.CapTypeExtended)
 		if err != nil {
 			log.Errorf("BDF:[%s]: failed to find Secondary PCIe Extended Cap: %v", dsp.BDFString(), err)
 			return &TrainError{Code: ErrSecPCIeExtCapNotFound, Message: err.Error()}
@@ -210,21 +197,21 @@ func (lt *Linktest) retrainLink(withEQ bool) error {
 
 	preResetSpeed := lt.dspLinkSpeed()
 
-	lnkctlAddr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKCTL
+	lnkctlAddr := lt.dspPCIeCapOffset + pci.ExpLnkCtl
 	origLnkctl := pciReadWord(dsp, lnkctlAddr)
 
 	hasLBNC, cleanup := lt.setupLBNC(origLnkctl, lnkctlAddr)
 	defer cleanup()
 
 	if withEQ {
-		lnkctl3Addr := secOffset + C.PCI_SEC_LNKCTL3
+		lnkctl3Addr := secOffset + pci.SecLnkCtl3
 		lnkctl3Val := pciReadWord(dsp, lnkctl3Addr)
-		pciWriteWord(dsp, lnkctl3Addr, lnkctl3Val|C.PCI_SEC_LNKCTL3_PERFORM_LINK_EQU)
+		pciWriteWord(dsp, lnkctl3Addr, lnkctl3Val|pci.SecLnkCtl3PerformEQ)
 		log.V(2).Infof("BDF:[%s]: Set Perform Equalization bit (addr 0x%x, val 0x%x)",
-			dsp.BDFString(), lnkctl3Addr, lnkctl3Val|C.PCI_SEC_LNKCTL3_PERFORM_LINK_EQU)
+			dsp.BDFString(), lnkctl3Addr, lnkctl3Val|pci.SecLnkCtl3PerformEQ)
 	}
 
-	lt.setRetrainLink(origLnkctl, C.PCI_EXP_LNKCTL_BWMIE)
+	lt.setRetrainLink(origLnkctl, pci.ExpLnkCtlBWMIE)
 
 	if !hasLBNC {
 		return lt.pollLinkUp(preResetSpeed)
@@ -233,31 +220,31 @@ func (lt *Linktest) retrainLink(withEQ bool) error {
 }
 
 // setupLBNC checks whether the Downstream Port supports Link Bandwidth Notification Capability
-// (PCI_EXP_LNKCAP_LBNC). When supported, it temporarily masks PCI_EXP_LNKCTL_BWMIE if set, clears
-// PCI_EXP_LNKSTA_BWMGMT (RW1C), and returns a cleanup callback that clears BWMGMT and restores
+// (pci.ExpLnkCapLBNC). When supported, it temporarily masks pci.ExpLnkCtlBWMIE if set, clears
+// pci.ExpLnkStaBWMgmt (RW1C), and returns a cleanup callback that clears BWMGMT and restores
 // Link Control on return.
 func (lt *Linktest) setupLBNC(origLnkctl uint16, lnkctlAddr int32) (hasLBNC bool, cleanup func()) {
-	hasLBNC = (pciReadLong(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKCAP) & C.PCI_EXP_LNKCAP_LBNC) != 0
+	hasLBNC = (pciReadLong(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCap) & pci.ExpLnkCapLBNC) != 0
 	if !hasLBNC {
 		return false, func() {}
 	}
 
 	cleanup = func() {}
-	if (origLnkctl & C.PCI_EXP_LNKCTL_BWMIE) != 0 {
+	if (origLnkctl & pci.ExpLnkCtlBWMIE) != 0 {
 		// Temporarily mask Link Bandwidth Management Interrupt Enable during retrain so an OS
 		// bandwidth-notification ISR cannot clear BWMGMT before polling observes it.
-		pciWriteWord(lt.Dsp, lnkctlAddr, origLnkctl&^uint16(C.PCI_EXP_LNKCTL_BWMIE))
+		pciWriteWord(lt.Dsp, lnkctlAddr, origLnkctl&^pci.ExpLnkCtlBWMIE)
 		cleanup = func() {
 			// Clear BWMGMT (RW1C) before restoring BWMIE so (BWMIE && BWMGMT) does not transition
 			// 0 -> 1 on return and trigger a deferred bandwidth-notification ISR during the next
 			// retrain iteration.
-			pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKSTA, uint16(C.PCI_EXP_LNKSTA_BWMGMT))
-			pciWriteWord(lt.Dsp, lnkctlAddr, origLnkctl&^uint16(C.PCI_EXP_LNKCTL_RETRAIN))
+			pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta, pci.ExpLnkStaBWMgmt)
+			pciWriteWord(lt.Dsp, lnkctlAddr, origLnkctl&^pci.ExpLnkCtlRetrain)
 		}
 	}
-	// Write only PCI_EXP_LNKSTA_BWMGMT (RW1C) rather than read-modify-writing Link Status so
-	// PCI_EXP_LNKSTA_AUTBW (also RW1C) is not inadvertently cleared.
-	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKSTA, uint16(C.PCI_EXP_LNKSTA_BWMGMT))
+	// Write only pci.ExpLnkStaBWMgmt (RW1C) rather than read-modify-writing Link Status so
+	// Link Autonomous Bandwidth Status (also RW1C) is not inadvertently cleared.
+	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta, pci.ExpLnkStaBWMgmt)
 
 	return true, cleanup
 }
@@ -282,17 +269,17 @@ func (lt *Linktest) secondaryBusReset() error {
 				"Link speed mismatch (dsp: 0x%x, usp: 0x%x)", dspPresetSpeed, uspPresetSpeed),
 		}
 	}
-	origDspBridgeCtrl := pciReadWord(lt.Dsp, C.PCI_BRIDGE_CONTROL)
-	if origDspBridgeCtrl&C.PCI_BRIDGE_CTL_BUS_RESET != 0 {
+	origDspBridgeCtrl := pciReadWord(lt.Dsp, pci.RegBridgeCtl)
+	if origDspBridgeCtrl&pci.BridgeCtlBusReset != 0 {
 		log.Warningf("BDF:[%s]: SBR bit is already set (origDspBridgeCtrl: 0x%x)",
 			lt.Cfg.GetUspBdf(), origDspBridgeCtrl)
 	}
 
 	// Sets and clears the Secondary Bus Reset bit.
 	log.V(2).Infof("BDF:[%s]: Write SBR=1 to PCI_BRIDGE_CONTROL", lt.Cfg.GetUspBdf())
-	pciWriteWord(lt.Dsp, C.PCI_BRIDGE_CONTROL, origDspBridgeCtrl|C.PCI_BRIDGE_CTL_BUS_RESET)
-	newDspBridgeCtrl := pciReadWord(lt.Dsp, C.PCI_BRIDGE_CONTROL) // Read-after-write to ensure effective write.
-	if newDspBridgeCtrl&C.PCI_BRIDGE_CTL_BUS_RESET == 0 {
+	pciWriteWord(lt.Dsp, pci.RegBridgeCtl, origDspBridgeCtrl|pci.BridgeCtlBusReset)
+	newDspBridgeCtrl := pciReadWord(lt.Dsp, pci.RegBridgeCtl) // Read-after-write to ensure effective write.
+	if newDspBridgeCtrl&pci.BridgeCtlBusReset == 0 {
 		log.Errorf("BDF:[%s]: Failed to set SBR bit (newDspBridgeCtrl: 0x%x, origDspBridgeCtrl: 0x%x)",
 			lt.Cfg.GetUspBdf(), newDspBridgeCtrl, origDspBridgeCtrl)
 		return &TrainError{
@@ -307,9 +294,9 @@ func (lt *Linktest) secondaryBusReset() error {
 
 	// Wait for a teardown time and clears the Secondary Bus Reset bit.
 	time.Sleep(Teardownwait)
-	pciWriteWord(lt.Dsp, C.PCI_BRIDGE_CONTROL, origDspBridgeCtrl&^C.PCI_BRIDGE_CTL_BUS_RESET)
-	newDspBridgeCtrl = pciReadWord(lt.Dsp, C.PCI_BRIDGE_CONTROL) // Read-after-write to ensure effective write.
-	if newDspBridgeCtrl&C.PCI_BRIDGE_CTL_BUS_RESET != 0 {
+	pciWriteWord(lt.Dsp, pci.RegBridgeCtl, origDspBridgeCtrl&^pci.BridgeCtlBusReset)
+	newDspBridgeCtrl = pciReadWord(lt.Dsp, pci.RegBridgeCtl) // Read-after-write to ensure effective write.
+	if newDspBridgeCtrl&pci.BridgeCtlBusReset != 0 {
 		log.Errorf("BDF:[%s]: Failed to clear SBR bit (newDspBridgeCtrl: 0x%x, origDspBridgeCtrl: 0x%x)",
 			lt.Cfg.GetUspBdf(), newDspBridgeCtrl, origDspBridgeCtrl)
 		return &TrainError{
@@ -346,7 +333,7 @@ func (lt *Linktest) secondaryBusReset() error {
 // reenable disables and re-enables a link. It returns true if the link is successfully disabled
 // and re-enabled, and false otherwise.
 func (lt *Linktest) reenable() error {
-	lnkctlAddr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKCTL
+	lnkctlAddr := lt.dspPCIeCapOffset + pci.ExpLnkCtl
 
 	// Record the original state so it can be checked and restored later.
 	uspPresetSpeed, err := lt.uspLinkSpeed()
@@ -366,14 +353,14 @@ func (lt *Linktest) reenable() error {
 		}
 	}
 	origLnkCtl := pciReadWord(lt.Dsp, lnkctlAddr)
-	if origLnkCtl&C.PCI_EXP_LNKCTL_DISABLE != 0 {
+	if origLnkCtl&pci.ExpLnkCtlDisable != 0 {
 		log.Warningf("BDF:[%s]: Link is already disabled, (origLnkCtl: 0x%x)",
 			lt.Cfg.GetUspBdf(), origLnkCtl)
 	}
 
 	// Disable the link and poll until the link is down.
 	log.V(2).Infof("BDF:[%s]: Write Disable=1 to Link Control Register", lt.Cfg.GetUspBdf())
-	pciWriteWord(lt.Dsp, lnkctlAddr, origLnkCtl|C.PCI_EXP_LNKCTL_DISABLE)
+	pciWriteWord(lt.Dsp, lnkctlAddr, origLnkCtl|pci.ExpLnkCtlDisable)
 	log.V(2).Infof("BDF:[%s]: Start polling until link is down", lt.Cfg.GetUspBdf())
 	lnkDownErr := lt.pollLinkDisabled()
 	if lnkDownErr != nil {
@@ -415,7 +402,7 @@ func (lt *Linktest) speedStep() (err error) {
 		return err
 	}
 	startSpeed := lt.dspLinkSpeed()
-	lnkctl2Addr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKCTL2
+	lnkctl2Addr := lt.dspPCIeCapOffset + pci.ExpLnkCtl2
 	origLnkctl2 := pciReadWord(lt.Dsp, lnkctl2Addr)
 
 	// Checks every step before anything is written, so that an untrainable step fails the
@@ -485,7 +472,7 @@ func (lt *Linktest) supportedSpeedSteps(startSpeed uint16) ([]uint16, error) {
 // setRetrainLink sets Retrain Link in the DSP's Link Control Register, whose current value is
 // lnkctl, with the bits in clear cleared.
 func (lt *Linktest) setRetrainLink(lnkctl, clear uint16) {
-	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKCTL, (lnkctl&^clear)|C.PCI_EXP_LNKCTL_RETRAIN)
+	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl, (lnkctl&^clear)|pci.ExpLnkCtlRetrain)
 }
 
 // retrainToSpeed sets the DSP's Target Link Speed to speed, sets Retrain Link, and polls until both
@@ -494,11 +481,11 @@ func (lt *Linktest) retrainToSpeed(speed uint16) error {
 	if err := lt.pollNotTraining(); err != nil {
 		return err
 	}
-	lnkctl2Addr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKCTL2
+	lnkctl2Addr := lt.dspPCIeCapOffset + pci.ExpLnkCtl2
 	lnkctl2 := pciReadWord(lt.Dsp, lnkctl2Addr)
 	pciWriteWord(lt.Dsp, lnkctl2Addr, (lnkctl2&^lnkctl2TargetSpeedMask)|speed)
 
-	lnkctl := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKCTL)
+	lnkctl := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl)
 	start := time.Now()
 	lt.setRetrainLink(lnkctl, 0)
 	err := lt.pollLinkSpeed(speed, false, lt.speedStepTimeout)
@@ -514,11 +501,11 @@ func (lt *Linktest) retrainToSpeed(speed uint16) error {
 // reading all ones, because there is nothing to retrain and polling would only wait for the full
 // timeout.
 func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, linkDown bool) error {
-	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKCTL2, origLnkctl2)
+	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl2, origLnkctl2)
 	if linkDown {
 		return nil
 	}
-	if usplnksta := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+C.PCI_EXP_LNKSTA); usplnksta == lnkdownUspLnkSta {
+	if usplnksta := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta); usplnksta == lnkdownUspLnkSta {
 		return &TrainError{Code: ErrLinkDown, Message: fmt.Sprintf(
 			"failed to restore the link speed: USP Link Status is 0x%04x", usplnksta)}
 	}
@@ -530,7 +517,7 @@ func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, linkDown 
 	}
 	log.Warningf("BDF:[%s]: Link speed is 0x%x after the speed steps, retraining back to 0x%x",
 		lt.Cfg.GetUspBdf(), lt.dspLinkSpeed(), startSpeed)
-	lt.setRetrainLink(pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKCTL), 0)
+	lt.setRetrainLink(pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl), 0)
 	if err := lt.pollLinkSpeed(startSpeed, true, lt.linkUpTimeout); err != nil {
 		return fmt.Errorf("failed to restore the link speed: %w", err)
 	}
@@ -546,10 +533,10 @@ func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, linkDown 
 //
 // See PCIe Spec 6.4 Ch. 7.5.3.18 Link Capabilities 2 Register.
 func supportedLinkSpeeds(dev pci.Dev, capOffset int32) (map[int32]bool, error) {
-	lnkcap2 := pciReadLong(dev, capOffset+C.PCI_EXP_LNKCAP2)
+	lnkcap2 := pciReadLong(dev, capOffset+pci.ExpLnkCap2)
 	// slsv is the Supported Link Speeds Vector, where bit n set means the Target Link Speed n+1 is
 	// supported.
-	slsv := uint32(C.lnkcap2Speed(C.uint32_t(lnkcap2)))
+	slsv := pci.ExpLnkCap2Speed(lnkcap2)
 	if slsv == 0 {
 		return nil, &TrainError{Code: ErrNoSupportedLinkSpeeds, Message: fmt.Sprintf(
 			"device %s has no Supported Link Speeds Vector (Link Capabilities 2: 0x%08x)", devBDF(dev), lnkcap2)}
@@ -565,19 +552,19 @@ func supportedLinkSpeeds(dev pci.Dev, capOffset int32) (map[int32]bool, error) {
 
 // dspLinkSpeed returns the current link speed of the DSP.
 func (lt *Linktest) dspLinkSpeed() uint16 {
-	staVal := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKSTA)
-	speed := staVal & C.PCI_EXP_LNKSTA_SPEED
+	staVal := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
+	speed := staVal & pci.ExpLnkStaSpeedMask
 	return speed
 }
 
 // uspLinkSpeed returns the current link speed of the USP.
 // Returns ErrLinkDown if the link is down (USP link status value is 0xffff).
 func (lt *Linktest) uspLinkSpeed() (uint16, error) {
-	staVal := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+C.PCI_EXP_LNKSTA)
+	staVal := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
 	if staVal == lnkdownUspLnkSta {
 		return 0, &TrainError{Code: ErrLinkDown, Message: "Failed to read USP link speed due to 0xffff"}
 	}
-	return (staVal & C.PCI_EXP_LNKSTA_SPEED), nil
+	return (staVal & pci.ExpLnkStaSpeedMask), nil
 }
 
 var (
@@ -597,10 +584,10 @@ func devBDF(dev pci.Dev) string {
 }
 
 // getPCIeCapOffset scans the PCI capability linked list for PCIe CAP.
-// Refers to pciutils/ls-caps.c
+// Refers to PCI Express Base Specification, Rev. 6.4, Section 7.5.1.1.11.
 var getPCIeCapOffset = func(dev pci.Dev) (int32, *TrainError) {
 	const (
-		capabilityStart = C.PCI_CAPABILITY_LIST
+		capabilityStart = pci.RegCapPtr
 		capabilityMask  = 0x00FF
 		addrMask        = 0x00FC
 		nextPos         = 8
@@ -617,7 +604,7 @@ var getPCIeCapOffset = func(dev pci.Dev) (int32, *TrainError) {
 			return 0, &TrainError{Code: ErrLinkDown,
 				Message: fmt.Sprintf("Capability chain broken at 0x%x on device %s (read 0xFFFF)", addr, devBDF(dev))}
 		}
-		if (hdr & capabilityMask) == C.PCI_CAP_ID_EXP {
+		if (hdr & capabilityMask) == pci.CapIDExp {
 			return addr, nil
 		}
 		been[addr] = true
@@ -673,7 +660,7 @@ var getPCIeExtCapOffset = func(dev pci.Dev, wantExtCapID uint16) (int32, error) 
 // getSriovCapOffset scans the PCIe extended capability linked list for the SR-IOV Extended Capability.
 // Refers to PCIe Base Specification 6.4 Chapter 9.4.
 var getSriovCapOffset = func(dev pci.Dev) (int32, error) {
-	return getPCIeExtCapOffset(dev, C.PCI_EXT_CAP_ID_SRIOV)
+	return getPCIeExtCapOffset(dev, pci.ExtCapIDSRIOV)
 }
 
 // ReadLinkTrainProto reads in the linktrain.proto in text format.
@@ -724,13 +711,13 @@ func extendLinkTrainFields(dev pci.Dev, cfg *pb.LinkTrain, uspPCIeCapOffset int3
 			name   string
 			offset int32
 		}{
-			{"PcieDeviceControl", C.PCI_EXP_DEVCTL},
-			{"PcieLinkControl", C.PCI_EXP_LNKCTL},
-			{"PcieSlotControl", C.PCI_EXP_SLTCTL},
-			{"PcieRootControl", C.PCI_EXP_RTCTL},
-			{"PcieDeviceControl2", C.PCI_EXP_DEVCTL2},
-			{"PcieLinkControl2", C.PCI_EXP_LNKCTL2},
-			{"PcieSlotControl2", C.PCI_EXP_SLTCTL2},
+			{"PcieDeviceControl", pci.ExpDevCtl},
+			{"PcieLinkControl", pci.ExpLnkCtl},
+			{"PcieSlotControl", pci.ExpSltCtl},
+			{"PcieRootControl", pci.ExpRtCtl},
+			{"PcieDeviceControl2", pci.ExpDevCtl2},
+			{"PcieLinkControl2", pci.ExpLnkCtl2},
+			{"PcieSlotControl2", pci.ExpSltCtl2},
 		}
 		for _, reg := range ctrlOffsets {
 			cfg.Field = append(cfg.Field, &pb.LinkTrain_PciConfigField{
@@ -955,9 +942,9 @@ var matchTestTarget = func(dev pci.Dev, cfg *pb.LinkTrain) (*testTarget, error) 
 		log.Warningf("BDF:[%s]: Failed to get PCIe Capability offset: %v", dev.BDFString(), terr)
 		return nil, nil
 	}
-	portType := pciReadWord(dev, offset+C.PCI_EXP_FLAGS) & C.PCI_EXP_FLAGS_TYPE
+	portType := pciReadWord(dev, offset+pci.ExpFlags) & pci.ExpFlagsTypeMask
 	portType = portType >> 4
-	if portType != C.PCI_EXP_TYPE_ENDPOINT && portType != C.PCI_EXP_TYPE_UPSTREAM {
+	if portType != pci.ExpTypeEndpoint && portType != pci.ExpTypeUpstream {
 		return nil, nil
 	}
 

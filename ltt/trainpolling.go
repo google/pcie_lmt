@@ -14,19 +14,13 @@
 
 package linktrain
 
-/*
- #include <stdlib.h>
- #include "lib/pci.h"
- #include "lib/header.h"
-*/
-import "C"
-
 import (
 	"fmt"
 	"strings"
 	"time"
 
 	log "github.com/golang/glog"
+	pci "pciutils"
 )
 
 const (
@@ -85,10 +79,10 @@ func pollUntil[T any](lt *Linktest, readWords func() T, until func(T) string, ti
 }
 
 func (lt *Linktest) getLinkUpState() linkUpState {
-	dspLnksta := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+C.PCI_EXP_LNKSTA)
+	dspLnksta := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
 	// Debug only log (v=3).
 	log.V(3).Infof("BDF:[%s]: pollLinkUp: read dsplnksta=0x%04x", lt.Cfg.GetUspBdf(), dspLnksta)
-	uspLnksta := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+C.PCI_EXP_LNKSTA)
+	uspLnksta := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
 	// Debug only log (v=3).
 	log.V(3).Infof("BDF:[%s]: pollLinkUp: read usplnksta=0x%04x", lt.Cfg.GetUspBdf(), uspLnksta)
 	return linkUpState{
@@ -99,10 +93,10 @@ func (lt *Linktest) getLinkUpState() linkUpState {
 
 // linkNotUpReasons returns the individual reasons why the link is not yet up, or nil if it is up.
 func linkNotUpReasons(s linkUpState, preResetSpeed uint16) []string {
-	trainingBit := (s.dsplnksta & C.PCI_EXP_LNKSTA_TRAIN) != 0
-	dlActBit := (s.dsplnksta & C.PCI_EXP_LNKSTA_DL_ACT) != 0
-	dspCurrentSpeed := s.dsplnksta & C.PCI_EXP_LNKSTA_SPEED
-	uspCurrentSpeed := s.usplnksta & C.PCI_EXP_LNKSTA_SPEED
+	trainingBit := (s.dsplnksta & pci.ExpLnkStaTrain) != 0
+	dlActBit := (s.dsplnksta & pci.ExpLnkStaDLActive) != 0
+	dspCurrentSpeed := s.dsplnksta & pci.ExpLnkStaSpeedMask
+	uspCurrentSpeed := s.usplnksta & pci.ExpLnkStaSpeedMask
 
 	var reasons []string
 	if trainingBit {
@@ -141,15 +135,15 @@ func linkNotUpReason(s linkUpState, preResetSpeed uint16, uspBdf string) string 
 	return ret
 }
 
-// pollNotTraining waits until the Downstream Port Link Training bit (PCI_EXP_LNKSTA_TRAIN) is 0b
+// pollNotTraining waits until the Downstream Port Link Training bit (pci.ExpLnkStaTrain) is 0b
 // before software writes Perform Equalization or Retrain Link (PCIe Base Spec Sec 7.5.3.7).
 func (lt *Linktest) pollNotTraining() error {
-	dspLnkstaAddr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKSTA
+	dspLnkstaAddr := lt.dspPCIeCapOffset + pci.ExpLnkSta
 	readWords := func() uint16 {
 		return pciReadWord(lt.Dsp, dspLnkstaAddr)
 	}
 	notTraining := func(dsplnksta uint16) string {
-		if (dsplnksta & C.PCI_EXP_LNKSTA_TRAIN) != 0 {
+		if (dsplnksta & pci.ExpLnkStaTrain) != 0 {
 			return fmt.Sprintf("stuck in training before retrain (dsplnksta: 0x%04x)", dsplnksta)
 		}
 		return ""
@@ -162,9 +156,9 @@ func (lt *Linktest) pollNotTraining() error {
 
 // pollRetrainComplete polls until a Link Retrain (with or without Equalization) has transitioned
 // through Recovery and returned to L0 without requiring a post-DL_Active reset settle sleep:
-//   - PCI_EXP_LNKSTA_BWMGMT == 1b, proving hardware completed the requested Link Retrain Recovery
+//   - pci.ExpLnkStaBWMgmt == 1b, proving hardware completed the requested Link Retrain Recovery
 //     cycle rather than returning a stale pre-Recovery L0 read.
-//   - PCI_EXP_LNKSTA_TRAIN == 0b, PCI_EXP_LNKSTA_DL_ACT == 1b, USP Link Status != 0xffff, and both
+//   - pci.ExpLnkStaTrain == 0b, pci.ExpLnkStaDLActive == 1b, USP Link Status != 0xffff, and both
 //     DSP and USP Current Link Speeds >= preResetSpeed.
 func (lt *Linktest) pollRetrainComplete(preResetSpeed uint16) error {
 	readWords := func() linkUpState {
@@ -172,7 +166,7 @@ func (lt *Linktest) pollRetrainComplete(preResetSpeed uint16) error {
 	}
 	retrainDone := func(s linkUpState) string {
 		var reasons []string
-		if (s.dsplnksta & C.PCI_EXP_LNKSTA_BWMGMT) == 0 {
+		if (s.dsplnksta & pci.ExpLnkStaBWMgmt) == 0 {
 			reasons = append(reasons, "retrain recovery not yet completed (BWMGMT=0)")
 		}
 		reasons = append(reasons, linkNotUpReasons(s, preResetSpeed)...)
@@ -225,7 +219,7 @@ func (lt *Linktest) pollLinkUp(preResetSpeed uint16) error {
 
 // pollLinkSpeed polls until the link is in L0 at speed after a Target Link Speed change, or at
 // speed or higher if orHigher is set:
-//   - the DSP's PCI_EXP_LNKSTA_TRAIN is 0b, PCI_EXP_LNKSTA_DL_ACT is 1b and Current Link Speed
+//   - the DSP's pci.ExpLnkStaTrain is 0b, pci.ExpLnkStaDLActive is 1b and Current Link Speed
 //     matches;
 //   - then the USP's Current Link Speed matches too.
 //
@@ -233,8 +227,8 @@ func (lt *Linktest) pollLinkUp(preResetSpeed uint16) error {
 // while it is in Recovery. Link Training is not required to have been seen as 1b: the retrain can
 // complete before the first read, and the speed change itself is the proof that it happened.
 func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Duration) error {
-	dspLnkstaAddr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKSTA
-	uspLnkstaAddr := lt.uspPCIeCapOffset + C.PCI_EXP_LNKSTA
+	dspLnkstaAddr := lt.dspPCIeCapOffset + pci.ExpLnkSta
+	uspLnkstaAddr := lt.uspPCIeCapOffset + pci.ExpLnkSta
 	want := fmt.Sprintf("0x%x", speed)
 	if orHigher {
 		want = ">= " + want
@@ -246,9 +240,9 @@ func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Dura
 	uspRead := false // Whether last.usplnksta was read.
 	readWords := func() linkUpState {
 		last = linkUpState{dsplnksta: pciReadWord(lt.Dsp, dspLnkstaAddr)}
-		uspRead = last.dsplnksta&C.PCI_EXP_LNKSTA_TRAIN == 0 &&
-			last.dsplnksta&C.PCI_EXP_LNKSTA_DL_ACT != 0 &&
-			speedOK(last.dsplnksta&C.PCI_EXP_LNKSTA_SPEED)
+		uspRead = last.dsplnksta&pci.ExpLnkStaTrain == 0 &&
+			last.dsplnksta&pci.ExpLnkStaDLActive != 0 &&
+			speedOK(last.dsplnksta&pci.ExpLnkStaSpeedMask)
 		if uspRead {
 			last.usplnksta = pciReadWord(lt.Usp, uspLnkstaAddr)
 		}
@@ -256,13 +250,13 @@ func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Dura
 	}
 	reached := func(s linkUpState) string {
 		var reasons []string
-		if s.dsplnksta&C.PCI_EXP_LNKSTA_TRAIN != 0 {
+		if s.dsplnksta&pci.ExpLnkStaTrain != 0 {
 			reasons = append(reasons, "in training")
 		}
-		if s.dsplnksta&C.PCI_EXP_LNKSTA_DL_ACT == 0 {
+		if s.dsplnksta&pci.ExpLnkStaDLActive == 0 {
 			reasons = append(reasons, "data link not active")
 		}
-		if got := s.dsplnksta & C.PCI_EXP_LNKSTA_SPEED; !speedOK(got) {
+		if got := s.dsplnksta & pci.ExpLnkStaSpeedMask; !speedOK(got) {
 			reasons = append(reasons, fmt.Sprintf("DSP speed 0x%x, want %s", got, want))
 		}
 		if len(reasons) > 0 {
@@ -271,7 +265,7 @@ func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Dura
 		if s.usplnksta == lnkdownUspLnkSta {
 			return fmt.Sprintf("USP Link Status is 0x%04x (dsplnksta: 0x%04x)", s.usplnksta, s.dsplnksta)
 		}
-		if got := s.usplnksta & C.PCI_EXP_LNKSTA_SPEED; !speedOK(got) {
+		if got := s.usplnksta & pci.ExpLnkStaSpeedMask; !speedOK(got) {
 			return fmt.Sprintf("USP speed 0x%x, want %s (dsplnksta: 0x%04x, usplnksta: 0x%04x)",
 				got, want, s.dsplnksta, s.usplnksta)
 		}
@@ -297,9 +291,9 @@ func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Dura
 //   - DSP Link Status Register: Data Link Layer Link Active bit is 0.
 //   - USP Link Status Register: Link Status is 0xffff.
 func (lt *Linktest) pollLinkDisabled() error {
-	dspLnkctlAddr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKCTL
-	dspLnkstaAddr := lt.dspPCIeCapOffset + C.PCI_EXP_LNKSTA
-	uspLnkstaAddr := lt.uspPCIeCapOffset + C.PCI_EXP_LNKSTA
+	dspLnkctlAddr := lt.dspPCIeCapOffset + pci.ExpLnkCtl
+	dspLnkstaAddr := lt.dspPCIeCapOffset + pci.ExpLnkSta
+	uspLnkstaAddr := lt.uspPCIeCapOffset + pci.ExpLnkSta
 	readWords := func() linkDisableState {
 		dsplnkctl := pciReadWord(lt.Dsp, dspLnkctlAddr)
 		// Debug only log (v=3).
@@ -317,8 +311,8 @@ func (lt *Linktest) pollLinkDisabled() error {
 		}
 	}
 	linkDown := func(s linkDisableState) string {
-		disableBit := (s.dsplnkctl & C.PCI_EXP_LNKCTL_DISABLE) != 0
-		dlActBit := (s.dsplnksta & C.PCI_EXP_LNKSTA_DL_ACT) != 0
+		disableBit := (s.dsplnkctl & pci.ExpLnkCtlDisable) != 0
+		dlActBit := (s.dsplnksta & pci.ExpLnkStaDLActive) != 0
 
 		var reasons []string
 		if !disableBit {

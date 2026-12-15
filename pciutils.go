@@ -251,7 +251,7 @@ func (dev Dev) Valid() bool {
 }
 
 // FindCapability searches the PCI device's capability list for a capability with the given ID.
-// capType specifies whether it is a conventional PCI capability (C.PCI_CAP_NORMAL) or a PCIe extended capability (C.PCI_CAP_EXTENDED).
+// capType specifies whether it is a conventional PCI capability (CapTypeNormal) or a PCIe extended capability (CapTypeExtended).
 // It returns the offset of the capability structure.
 func FindCapability(dev Dev, capID uint16, capType uint32) (int32, error) {
 	m.Lock()
