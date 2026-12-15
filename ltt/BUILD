@@ -76,6 +76,7 @@ go_test(
 go_binary(
     name = "ltt",
     srcs = ["ltt.go"],
+    pure = "on",
     x_defs = {
         "main.version": "{VERSION}",
         "main.buildTime": "{BUILD_TIME}",

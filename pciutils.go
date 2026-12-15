@@ -12,23 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package pciutils wraps around the third_party/pciutils C library
-// The cgo import is unique to the package. If two go packages both import the
-// pciutils, they cannot pass pointers to pciutils structures to each other.
-// Using interface{} results in panic: interface conversion: interface {} is
-// *pciutils._Ctype_struct_pci_dev, not *linkmargin._Ctype_struct_pci_dev
-// Therefore, this package serves as the single gateway to the pciutils cgo.
+// Package pciutils provides Linux sysfs PCI configuration space access and
+// device discovery for PCIe diagnostics.
 package pciutils
 
-/*
- #include <stdlib.h>
- #include "lib/pci.h"
- #include "lib/header.h"
-*/
 import (
-	"C"
-)
-import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -52,20 +41,21 @@ const (
 	cfgSpaceSize     = 4096  // PCIe extended config space size (Sec. 7.6).
 )
 
-// Dev exports the pciutils' device struct.
+// Dev is an opaque handle to a discovered PCI device.
 type Dev struct {
-	cptr *C.struct_pci_dev
+	d *pciDevice
 }
 
 type pciDevice struct {
 	info        PCIDevInfo
 	configPath  string
+	next        *pciDevice
 	mu          sync.Mutex // Lock order: d.mu -> openMu.
 	fd          int        // Initialized to -1 by newPCIDevice; zero value aliases stdin.
 	rw, tracked bool
 }
 
-// PCIDevInfo struct is used to export C.struct_pci_dev members.
+// PCIDevInfo holds a PCI device's identity, BDF address, and header layout type.
 type PCIDevInfo struct {
 	VendorID, DeviceID uint16
 	// Domain is the full PCI domain, which can exceed 16 bits, e.g. Intel VMD
@@ -75,20 +65,13 @@ type PCIDevInfo struct {
 	HdrType        int32
 }
 
-// GetDevInfo fills a PCIDevInfo from a Dev, as Dev members are not exported.
-// It must not lock m, because BDFString calls it while m is held.
+// GetDevInfo returns a snapshot of the device's immutable identity and BDF metadata.
+// It acquires no locks and remains safe to call after Cleanup.
 func (dev Dev) GetDevInfo() PCIDevInfo {
-	info := PCIDevInfo{
-		VendorID: uint16(dev.cptr.vendor_id),
-		DeviceID: uint16(dev.cptr.device_id),
-		// domain_16 is clamped to 0xffff for domains wider than 16 bits.
-		Domain:  int32(dev.cptr.domain),
-		Bus:     uint8(dev.cptr.bus),
-		Dev:     uint8(dev.cptr.dev),
-		Func:    uint8(dev.cptr._func),
-		HdrType: int32(dev.cptr.hdrtype),
+	if dev.d == nil {
+		return PCIDevInfo{}
 	}
-	return info
+	return dev.d.info
 }
 
 // BDFStr gets the device's BDF as a string, e.g. "0000:16:00.0".
@@ -96,98 +79,71 @@ func (d PCIDevInfo) BDFStr() string {
 	return fmt.Sprintf("%04x:%02x:%02x.%d", d.Domain, d.Bus, d.Dev, d.Func)
 }
 
-// Access exports the pciutils' access instance.
-var Access *C.struct_pci_access
-
-// Only one goroutine can call pciutils at a time, because it's not thread-safe.
-var m sync.Mutex
-
 // Lock order: d.mu -> openMu.
 var openMu sync.Mutex
 var openDevs []*pciDevice
 
 var sysfsDevicesDir = "/sys/bus/pci/devices"
 
-// WriteByte exports pciutils.pci_write_byte().
+// WriteByte writes an 8-bit value to the device's PCI configuration space.
 func WriteByte(dev Dev, addr int32, val uint8) {
-	m.Lock()
-	defer m.Unlock()
-	C.pci_write_byte(dev.cptr, C.int(addr), C.uchar(val))
+	writeConfig(dev.d, addr, []byte{val})
 }
 
-// WriteWord exports pciutils.pci_write_word().
+// WriteWord writes a little-endian 16-bit value to the device's PCI configuration space.
 func WriteWord(dev Dev, addr int32, val uint16) {
-	m.Lock()
-	defer m.Unlock()
-	C.pci_write_word(dev.cptr, C.int(addr), C.ushort(val))
+	var buf [2]byte
+	binary.LittleEndian.PutUint16(buf[:], val)
+	writeConfig(dev.d, addr, buf[:])
 }
 
-// WriteLong exports pciutils.pci_write_long().
+// WriteLong writes a little-endian 32-bit value to the device's PCI configuration space.
 func WriteLong(dev Dev, addr int32, val uint32) {
-	m.Lock()
-	defer m.Unlock()
-	C.pci_write_long(dev.cptr, C.int(addr), C.uint(val))
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], val)
+	writeConfig(dev.d, addr, buf[:])
 }
 
-// readByteLocked, readWordLocked, and readLongLocked require callers to hold m.
-func readByteLocked(dev Dev, addr int32) uint8 {
-	return uint8(C.pci_read_byte(dev.cptr, C.int(addr)))
-}
-
-func readWordLocked(dev Dev, addr int32) uint16 {
-	return uint16(C.pci_read_word(dev.cptr, C.int(addr)))
-}
-
-func readLongLocked(dev Dev, addr int32) uint32 {
-	return uint32(C.pci_read_long(dev.cptr, C.int(addr)))
-}
-
-// ReadByte exports pciutils.pci_read_byte().
+// ReadByte reads an 8-bit value from PCI configuration space, returning 0xff on error.
 func ReadByte(dev Dev, addr int32) uint8 {
-	m.Lock()
-	defer m.Unlock()
-	return readByteLocked(dev, addr)
+	var buf [1]byte
+	if !readConfig(dev.d, addr, buf[:]) {
+		return 0xff
+	}
+	return buf[0]
 }
 
-// ReadWord exports pciutils.pci_read_word().
+// ReadWord reads a 16-bit little-endian value from PCI configuration space, returning 0xffff on error.
 func ReadWord(dev Dev, addr int32) uint16 {
-	m.Lock()
-	defer m.Unlock()
-	return readWordLocked(dev, addr)
+	var buf [2]byte
+	if !readConfig(dev.d, addr, buf[:]) {
+		return 0xffff
+	}
+	return binary.LittleEndian.Uint16(buf[:])
 }
 
-// ReadLong exports pciutils.pci_read_long().
+// ReadLong reads a 32-bit little-endian value from PCI configuration space, returning 0xffffffff on error.
 func ReadLong(dev Dev, addr int32) uint32 {
-	m.Lock()
-	defer m.Unlock()
-	return readLongLocked(dev, addr)
+	var buf [4]byte
+	if !readConfig(dev.d, addr, buf[:]) {
+		return 0xffffffff
+	}
+	return binary.LittleEndian.Uint32(buf[:])
 }
 
-// GetNext exports the next pointer of a Dev.
+// GetNext returns the next device in the scanned list, or an invalid Dev at the end.
 func (dev Dev) GetNext() Dev {
-	return Dev{cptr: dev.cptr.next}
+	if dev.d == nil {
+		return Dev{}
+	}
+	return Dev{d: dev.d.next}
 }
 
-////////////////////////////////////////////////////////////////////////////////
-// These are helper functions to access pciutils.
+// Init is an idempotent no-op retained for compatibility with callers.
+func Init() {}
 
-// Init allocates an Access instance and initializes it.
-func Init() {
-	m.Lock()
-	defer m.Unlock()
-	// This code follows pciutils/setpci.c
-	Access = C.pci_alloc() // Get the pci_access structure
-	C.pci_init(Access)     // Initialize the PCI library
-}
-
-// Cleanup tears down the Access.
+// Cleanup closes all cached configuration-space file descriptors.
 func Cleanup() {
-	m.Lock()
-	defer m.Unlock()
-	C.pci_cleanup(Access) // Closes everything at the end.
-}
-
-func closeOpenDevices() {
 	openMu.Lock()
 	devs := openDevs
 	openDevs = nil
@@ -200,24 +156,25 @@ func closeOpenDevices() {
 	}
 }
 
-// ScanDevices gets a list of PCI devices.
+// ScanDevices enumerates PCI devices from sysfs and returns the head of the device list.
 func ScanDevices() Dev {
-	m.Lock()
-	defer m.Unlock()
-	C.pci_scan_bus(Access) // We want to get the list of devices.
-	devs := Access.devices
-	for dev := devs; dev != nil; dev = dev.next {
-		// Fills in the header info we need.
-		C.pci_fill_info(dev,
-			C.PCI_FILL_IDENT|
-				C.PCI_FILL_BASES|
-				C.PCI_FILL_CLASS|
-				C.PCI_FILL_DT_NODE|
-				C.PCI_FILL_RESCAN)
-		// The Header Type is not always filled. So, manually fills it.
-		dev.hdrtype = C.int(C.pci_read_byte(dev, C.int(C.PCI_HEADER_TYPE)) & headerLayoutMask)
+	entries, err := os.ReadDir(sysfsDevicesDir)
+	if err != nil {
+		log.Errorf("Failed reading PCI devices directory %s: %v", sysfsDevicesDir, err)
+		return Dev{}
 	}
-	return Dev{cptr: devs}
+	var head *pciDevice
+	tail := &head
+	for _, entry := range entries {
+		domain, bus, dev, fn, err := ParseBDF(entry.Name())
+		if err != nil {
+			continue
+		}
+		d := newPCIDevice(sysfsDevicesDir, entry.Name(), domain, bus, dev, fn)
+		*tail = d
+		tail = &d.next
+	}
+	return Dev{d: head}
 }
 
 func retryEINTR(fn func() (int, error)) (int, error) {
@@ -396,8 +353,9 @@ func ParseBDF(name string) (domain, bus, dev, fn int, err error) {
 
 // FindDSP identifies the downstream port (DSP) of an upstream port (USP).
 func (dev Dev) FindDSP() (Dev, error) {
-	m.Lock()
-	defer m.Unlock()
+	if !dev.Valid() {
+		return Dev{}, errors.New("cannot find a DSP for an invalid PCI device")
+	}
 	devName := dev.BDFString()
 	devPath := path.Join(sysfsDevicesDir, devName)
 	dspPath, err := os.Readlink(devPath)
@@ -411,52 +369,35 @@ func (dev Dev) FindDSP() (Dev, error) {
 		log.Errorf("BDF[%s]: Failed parsing DSP BDF: %s. Error: %v", devName, dspName, err)
 		return Dev{}, err
 	}
-	dsp := C.pci_get_dev(Access, C.int(domain), C.int(b), C.int(d), C.int(f))
-	// pci_get_dev() only allocates the device with its BDF. Without filling in
-	// the identity, the vendor and device IDs read back as 0.
-	C.pci_fill_info(dsp, C.PCI_FILL_IDENT)
-	return Dev{cptr: dsp}, nil
+	return Dev{d: newPCIDevice(sysfsDevicesDir, dspName, domain, b, d, f)}, nil
 }
 
 // BDFString gets a device's BDF as a string, or "invalid" if dev is not a valid device.
 func (dev Dev) BDFString() string {
-	if dev.cptr == nil {
+	if dev.d == nil {
 		return "invalid"
 	}
-	return fmt.Sprintf("%04x:%02x:%02x.%d", dev.cptr.domain, dev.cptr.bus, dev.cptr.dev, dev.cptr._func)
+	return dev.d.info.BDFStr()
 }
 
 // devAt returns a Dev with only its BDF filled in, for tests. It has no access to the config space.
 func devAt(domain int, bus, dev, fn uint8) Dev {
-	return Dev{cptr: &C.struct_pci_dev{domain: C.int(domain), bus: C.u8(bus), dev: C.u8(dev), _func: C.u8(fn)}}
-}
-
-// devWithConfig returns a Dev backed by a cached copy of cfg padded with 0xff to cfgSpaceSize, for tests.
-func devWithConfig(cfg []byte) (Dev, func()) {
-	buf := make([]byte, cfgSpaceSize)
-	for i := range buf {
-		buf[i] = 0xff
-	}
-	copy(buf, cfg)
-	p := C.CBytes(buf)
-	dev := devAt(0, 0, 0, 0)
-	C.pci_setup_cache(dev.cptr, (*C.u8)(p), cfgSpaceSize)
-	return dev, func() { C.free(p) }
+	return Dev{d: &pciDevice{info: PCIDevInfo{Domain: int32(domain), Bus: bus, Dev: dev, Func: fn}, fd: -1}}
 }
 
 // Valid returns whether Dev represents a valid device.
 func (dev Dev) Valid() bool {
-	return dev.cptr != nil
+	return dev.d != nil
 }
 
-// findNormalCap walks conventional PCI capabilities (0x40..0xff). Caller must hold m.
+// findNormalCap walks conventional PCI capabilities (0x40..0xff).
 func findNormalCap(dev Dev, capID uint16) (int32, bool) {
 	// Bail out if Status reads 0xffff (unresponsive/unreadable) or lacks the Capabilities List bit.
-	if st := readWordLocked(dev, regStatus); st == 0xffff || st&statusCapList == 0 {
+	if st := ReadWord(dev, regStatus); st == 0xffff || st&statusCapList == 0 {
 		return 0, false
 	}
 	// Read the head pointer from RegCapPtr and reject raw 0xff before masking reserved bits (0xff &^ 3 == 0xfc).
-	rawPtr := readByteLocked(dev, RegCapPtr)
+	rawPtr := ReadByte(dev, RegCapPtr)
 	if rawPtr == 0xff {
 		return 0, false
 	}
@@ -465,7 +406,7 @@ func findNormalCap(dev Dev, capID uint16) (int32, bool) {
 	for addr := int32(rawPtr) &^ 3; addr >= 0x40 && addr < extCapStart && !seen[addr/4]; {
 		seen[addr/4] = true
 		// Read the capability ID (low byte) and next pointer (high byte); stop if ID is 0xff.
-		hdr := readWordLocked(dev, addr)
+		hdr := ReadWord(dev, addr)
 		id := uint8(hdr)
 		if id == 0xff {
 			break
@@ -483,7 +424,7 @@ func findNormalCap(dev Dev, capID uint16) (int32, bool) {
 	return 0, false
 }
 
-// findExtendedCap walks PCIe extended capabilities (0x100..0xffc). Caller must hold m.
+// findExtendedCap walks PCIe extended capabilities (0x100..0xffc).
 func findExtendedCap(dev Dev, capID uint16) (int32, bool) {
 	// Bail out if the device lacks a PCI Express capability; extended config space requires PCIe.
 	if _, ok := findNormalCap(dev, CapIDExp); !ok {
@@ -494,7 +435,7 @@ func findExtendedCap(dev Dev, capID uint16) (int32, bool) {
 	for addr := int32(extCapStart); addr >= extCapStart && addr <= cfgSpaceSize-4 && !seen[addr/4]; {
 		seen[addr/4] = true
 		// Read the 32-bit header (ID in bits 15:0, next offset in bits 31:20); stop on 0 or 0xffffffff.
-		hdr := readLongLocked(dev, addr)
+		hdr := ReadLong(dev, addr)
 		if hdr == 0 || hdr == 0xffffffff {
 			break
 		}
@@ -514,8 +455,6 @@ func FindCapability(dev Dev, capID uint16, capType uint32) (int32, error) {
 	if !dev.Valid() {
 		return 0, fmt.Errorf("PCI capability 0x%x (type %d) not found on device %s", capID, capType, dev.BDFString())
 	}
-	m.Lock()
-	defer m.Unlock()
 	switch capType {
 	case CapTypeNormal:
 		if addr, ok := findNormalCap(dev, capID); ok {

@@ -91,6 +91,7 @@ go_test(
 go_binary(
     name = "lmt",
     srcs = ["lmt.go"],
+    pure = "on",
     x_defs = {
         "main.version": "{VERSION}",
         "main.buildTime": "{BUILD_TIME}",
@@ -111,14 +112,6 @@ go_library(
         "pci_regs.go",
         "pciutils.go",
     ],
-    cdeps = [
-        "@pciutils//:libpci",
-    ],
-    cgo = 1,
-    clinkopts = select({
-        "@//:dynamic_libpci": [],
-        "//conditions:default": ["-static"],
-    }),
     importpath = "pciutils",
     visibility = ["//visibility:public"],
     deps = [
