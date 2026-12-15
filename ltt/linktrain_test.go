@@ -1244,13 +1244,9 @@ func TestGetPCIeCapOffset(t *testing.T) {
 		pciReadWord = origReadWord
 	}()
 
-	const (
-		capListAddr = 0x34 // pci.RegCapPtr
-		capIDExp    = 0x10 // pci.CapIDExp
-	)
 	testCases := []struct {
 		name string
-		// capPtr is the first capability pointer, read from capListAddr.
+		// capPtr is the first capability pointer, read from pci.RegCapPtr.
 		capPtr uint8
 		// configMem maps a capability offset to its 16-bit header.
 		configMem  map[int32]uint16
@@ -1261,7 +1257,7 @@ func TestGetPCIeCapOffset(t *testing.T) {
 		{
 			name:       "PCIe capability found",
 			capPtr:     0x40,
-			configMem:  map[int32]uint16{0x40: capIDExp},
+			configMem:  map[int32]uint16{0x40: pci.CapIDExp},
 			wantOffset: 0x40,
 		},
 		{
@@ -1291,7 +1287,7 @@ func TestGetPCIeCapOffset(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			pciReadByte = func(dev pci.Dev, addr int32) uint8 {
-				if addr == capListAddr {
+				if addr == pci.RegCapPtr {
 					return tc.capPtr
 				}
 				return 0
@@ -1420,7 +1416,7 @@ func TestMatchTestTarget(t *testing.T) {
 
 	t.Run("internal switch bridge 0x06:0x80 is skipped", func(t *testing.T) {
 		getPCIeCapOffset = func(pci.Dev) (int32, *TrainError) { return 0x40, nil }
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0x5 << 4 } // pci.ExpTypeUpstream
+		pciReadWord = func(pci.Dev, int32) uint16 { return pci.ExpTypeUpstream << 4 }
 		pciReadByte = func(_ pci.Dev, addr int32) uint8 {
 			if addr == 0x0B {
 				return 0x06
@@ -1434,7 +1430,7 @@ func TestMatchTestTarget(t *testing.T) {
 
 	t.Run("FindDSP error is propagated", func(t *testing.T) {
 		getPCIeCapOffset = func(pci.Dev) (int32, *TrainError) { return 0x40, nil }
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0 } // pci.ExpTypeEndpoint
+		pciReadWord = func(pci.Dev, int32) uint16 { return pci.ExpTypeEndpoint << 4 }
 		pciReadByte = func(pci.Dev, int32) uint8 { return 0 }
 		findDSP = func(pci.Dev) (pci.Dev, error) { return pci.Dev{}, errors.New("no dsp") }
 		if got, err := matchTestTarget(pf0Dev, &pb.LinkTrain{}); err == nil || got != nil {
@@ -1444,7 +1440,7 @@ func TestMatchTestTarget(t *testing.T) {
 
 	t.Run("link_target mismatch skips link", func(t *testing.T) {
 		getPCIeCapOffset = func(pci.Dev) (int32, *TrainError) { return 0x40, nil }
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0 }
+		pciReadWord = func(pci.Dev, int32) uint16 { return pci.ExpTypeEndpoint << 4 }
 		pciReadByte = func(pci.Dev, int32) uint8 { return 0 }
 		findDSP = func(pci.Dev) (pci.Dev, error) { return pf0Dev, nil }
 		cfg := &pb.LinkTrain{
@@ -1466,7 +1462,7 @@ func TestMatchTestTarget(t *testing.T) {
 			}
 			return 0, &TrainError{Code: ErrLinkDown, Message: "dsp down"}
 		}
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0 }
+		pciReadWord = func(pci.Dev, int32) uint16 { return pci.ExpTypeEndpoint << 4 }
 		pciReadByte = func(pci.Dev, int32) uint8 { return 0 }
 		findDSP = func(pci.Dev) (pci.Dev, error) { return pf0Dev, nil }
 		if got, err := matchTestTarget(pf0Dev, &pb.LinkTrain{}); got != nil || err != nil {
@@ -1483,7 +1479,7 @@ func TestMatchTestTarget(t *testing.T) {
 			}
 			return 0x80, nil
 		}
-		pciReadWord = func(pci.Dev, int32) uint16 { return 0 }
+		pciReadWord = func(pci.Dev, int32) uint16 { return pci.ExpTypeEndpoint << 4 }
 		pciReadByte = func(pci.Dev, int32) uint8 { return 0 }
 		findDSP = func(pci.Dev) (pci.Dev, error) { return pf0Dev, nil }
 		cfg := &pb.LinkTrain{
@@ -1566,24 +1562,13 @@ func TestGetLinksBuildsLinktest(t *testing.T) {
 
 func TestRetrainHandshake(t *testing.T) {
 	const (
-		dspCap       = int32(0x80)
-		uspCap       = int32(0x40)
-		secExtCap    = int32(0x180)
-		offLnkCap    = int32(0x0c)
-		offLnkCtl    = int32(0x10)
-		offLnkSta    = int32(0x12)
-		offSecLnkCtl = int32(0x04)
+		dspCap    = int32(0x80)
+		uspCap    = int32(0x40)
+		secExtCap = int32(0x180)
 
-		lnkCapLBNC        = uint32(0x00200000)
-		lnkCtlDisable     = uint16(0x0010)
-		lnkCtlRetrain     = uint16(0x0020)
-		lnkStaSpeedGen5   = uint16(0x0005)
-		lnkStaSpeedGen4   = uint16(0x0004)
-		lnkStaTrain       = uint16(0x0800)
-		lnkStaDLAct       = uint16(0x2000)
-		lnkStaBWMgmt      = uint16(0x4000)
-		lnkStaAutBW       = uint16(0x8000)
-		secLnkCtlPerformE = uint16(0x0001)
+		lnkStaSpeedGen5 = uint16(0x0005)
+		lnkStaSpeedGen4 = uint16(0x0004)
+		lnkStaAutBW     = uint16(0x8000)
 	)
 
 	saveHooks := func(t *testing.T) {
@@ -1631,24 +1616,24 @@ func TestRetrainHandshake(t *testing.T) {
 		//   - Poll 1: stale pre-Recovery L0 read (TRAIN=0, BWMGMT=0) -> must NOT finish yet!
 		//   - Poll 2: in Recovery (TRAIN=1, BWMGMT=0) -> must NOT finish yet!
 		//   - Poll 3: Recovery exited to L0 (TRAIN=0, BWMGMT=1, DL_ACT=1, Gen5) -> finishes!
-		dspSta := lnkStaDLAct | lnkStaSpeedGen5 | lnkStaBWMgmt | lnkStaAutBW
+		dspSta := pci.ExpLnkStaDLActive | lnkStaSpeedGen5 | pci.ExpLnkStaBWMgmt | lnkStaAutBW
 		preReads := 0
 		postRetrainReads := 0
 		retrainTriggered := false
 
 		pciReadLong = func(_ pci.Dev, addr int32) uint32 {
-			if addr == dspCap+offLnkCap {
-				return lnkCapLBNC
+			if addr == dspCap+pci.ExpLnkCap {
+				return pci.ExpLnkCapLBNC
 			}
 			return 0
 		}
 		pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 			switch addr {
-			case dspCap + offLnkSta:
+			case dspCap + pci.ExpLnkSta:
 				if !retrainTriggered {
 					preReads++
 					if preReads == 1 {
-						return dspSta | lnkStaTrain
+						return dspSta | pci.ExpLnkStaTrain
 					}
 					return dspSta
 				}
@@ -1659,16 +1644,16 @@ func TestRetrainHandshake(t *testing.T) {
 					return dspSta
 				case 2:
 					// Active Recovery (TRAIN=1, BWMGMT=0).
-					return dspSta | lnkStaTrain
+					return dspSta | pci.ExpLnkStaTrain
 				default:
 					// Completed Recovery (TRAIN=0, BWMGMT=1).
-					dspSta |= lnkStaBWMgmt
+					dspSta |= pci.ExpLnkStaBWMgmt
 					return dspSta
 				}
-			case dspCap + offLnkCtl:
+			case dspCap + pci.ExpLnkCtl:
 				return 0x0440 // Include BWMIE (0x0400) + Common Clock (0x0040) to verify BWMIE masking/restoration.
-			case uspCap + offLnkSta:
-				return lnkStaDLAct | lnkStaSpeedGen5
+			case uspCap + pci.ExpLnkSta:
+				return pci.ExpLnkStaDLActive | lnkStaSpeedGen5
 			default:
 				return 0
 			}
@@ -1676,11 +1661,11 @@ func TestRetrainHandshake(t *testing.T) {
 		pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
 			writes = append(writes, writeOp{addr: addr, val: val})
 			switch addr {
-			case dspCap + offLnkSta:
+			case dspCap + pci.ExpLnkSta:
 				// RW1C semantics: writing 1 clears that status bit; writing 0 preserves it.
-				dspSta &^= val & (lnkStaBWMgmt | lnkStaAutBW)
-			case dspCap + offLnkCtl:
-				if val&lnkCtlRetrain != 0 {
+				dspSta &^= val & (pci.ExpLnkStaBWMgmt | lnkStaAutBW)
+			case dspCap + pci.ExpLnkCtl:
+				if val&pci.ExpLnkCtlRetrain != 0 {
 					retrainTriggered = true
 				}
 			}
@@ -1697,16 +1682,16 @@ func TestRetrainHandshake(t *testing.T) {
 			t.Errorf("retrain() took %v, want < 150ms (must not sleep linkUpStableDelay=%v)", elapsed, lt.linkUpStableDelay)
 		}
 		wantWrites := []writeOp{
-			{addr: dspCap + offLnkCtl, val: 0x0040},
-			{addr: dspCap + offLnkSta, val: lnkStaBWMgmt},
-			{addr: dspCap + offLnkCtl, val: 0x0040 | lnkCtlRetrain},
-			{addr: dspCap + offLnkSta, val: lnkStaBWMgmt},
-			{addr: dspCap + offLnkCtl, val: 0x0440},
+			{addr: dspCap + pci.ExpLnkCtl, val: 0x0040},
+			{addr: dspCap + pci.ExpLnkSta, val: pci.ExpLnkStaBWMgmt},
+			{addr: dspCap + pci.ExpLnkCtl, val: 0x0040 | pci.ExpLnkCtlRetrain},
+			{addr: dspCap + pci.ExpLnkSta, val: pci.ExpLnkStaBWMgmt},
+			{addr: dspCap + pci.ExpLnkCtl, val: 0x0440},
 		}
 		if !slices.Equal(writes, wantWrites) {
 			t.Errorf("retrain() writes = %+v, want %+v", writes, wantWrites)
 		}
-		if dspSta&lnkStaBWMgmt != 0 {
+		if dspSta&pci.ExpLnkStaBWMgmt != 0 {
 			t.Errorf("retrain() left BWMGMT=1 when restoring BWMIE=1 (dspSta=0x%04x)", dspSta)
 		}
 		if dspSta&lnkStaAutBW == 0 {
@@ -1721,51 +1706,51 @@ func TestRetrainHandshake(t *testing.T) {
 		saveHooks(t)
 
 		pciFindCapability = func(_ pci.Dev, capID uint16, _ uint32) (int32, error) {
-			if capID == 0x0019 {
+			if capID == pci.ExtCapIDSecPCIE {
 				return secExtCap, nil
 			}
 			return 0, errors.New("unexpected cap lookup")
 		}
 		pciReadLong = func(_ pci.Dev, addr int32) uint32 {
-			if addr == dspCap+offLnkCap {
-				return lnkCapLBNC
+			if addr == dspCap+pci.ExpLnkCap {
+				return pci.ExpLnkCapLBNC
 			}
 			return 0
 		}
 
 		var lnkCtl3 uint16 = 0x0002 // Preserve unrelated bit 1; hardware leaves PERFORM_LINK_EQU set.
-		dspSta := lnkStaDLAct | lnkStaSpeedGen5 | lnkStaBWMgmt
+		dspSta := pci.ExpLnkStaDLActive | lnkStaSpeedGen5 | pci.ExpLnkStaBWMgmt
 		polls := 0
 		retrainTriggered := false
 
 		pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 			switch addr {
-			case secExtCap + offSecLnkCtl:
+			case secExtCap + pci.SecLnkCtl3:
 				return lnkCtl3
-			case dspCap + offLnkSta:
+			case dspCap + pci.ExpLnkSta:
 				if retrainTriggered {
 					polls++
 					if polls >= 3 {
-						dspSta |= lnkStaBWMgmt
+						dspSta |= pci.ExpLnkStaBWMgmt
 					}
 				}
 				return dspSta
-			case dspCap + offLnkCtl:
+			case dspCap + pci.ExpLnkCtl:
 				return 0
-			case uspCap + offLnkSta:
-				return lnkStaDLAct | lnkStaSpeedGen5
+			case uspCap + pci.ExpLnkSta:
+				return pci.ExpLnkStaDLActive | lnkStaSpeedGen5
 			default:
 				return 0
 			}
 		}
 		pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
 			switch addr {
-			case dspCap + offLnkSta:
-				dspSta &^= val & lnkStaBWMgmt
-			case secExtCap + offSecLnkCtl:
+			case dspCap + pci.ExpLnkSta:
+				dspSta &^= val & pci.ExpLnkStaBWMgmt
+			case secExtCap + pci.SecLnkCtl3:
 				lnkCtl3 = val
-			case dspCap + offLnkCtl:
-				if val&lnkCtlRetrain != 0 {
+			case dspCap + pci.ExpLnkCtl:
+				if val&pci.ExpLnkCtlRetrain != 0 {
 					retrainTriggered = true
 				} else {
 					t.Errorf("retrainWithEQ() unexpected Link Control write 0x%04x when BWMIE=0", val)
@@ -1781,8 +1766,8 @@ func TestRetrainHandshake(t *testing.T) {
 		if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
 			t.Errorf("retrainWithEQ() took %v, want < 150ms", elapsed)
 		}
-		if lnkCtl3 != (0x0002 | secLnkCtlPerformE) {
-			t.Errorf("retrainWithEQ() lnkCtl3 = 0x%04x, want 0x%04x", lnkCtl3, 0x0002|secLnkCtlPerformE)
+		if lnkCtl3 != (0x0002 | pci.SecLnkCtl3PerformEQ) {
+			t.Errorf("retrainWithEQ() lnkCtl3 = 0x%04x, want 0x%04x", lnkCtl3, 0x0002|pci.SecLnkCtl3PerformEQ)
 		}
 		if polls < 3 {
 			t.Errorf("retrainWithEQ() finished after %d polls, want >= 3 (must wait for BWMGMT=1)", polls)
@@ -1807,13 +1792,13 @@ func TestRetrainHandshake(t *testing.T) {
 		wroteLnkSta := false
 		pciReadLong = func(pci.Dev, int32) uint32 { return 0 } // LBNC = 0
 		pciReadWord = func(_ pci.Dev, addr int32) uint16 {
-			if addr == dspCap+offLnkSta || addr == uspCap+offLnkSta {
-				return lnkStaDLAct | lnkStaSpeedGen5 // BWMGMT hardwired 0
+			if addr == dspCap+pci.ExpLnkSta || addr == uspCap+pci.ExpLnkSta {
+				return pci.ExpLnkStaDLActive | lnkStaSpeedGen5 // BWMGMT hardwired 0
 			}
 			return 0
 		}
 		pciWriteWord = func(_ pci.Dev, addr int32, _ uint16) {
-			if addr == dspCap+offLnkSta {
+			if addr == dspCap+pci.ExpLnkSta {
 				wroteLnkSta = true
 			}
 		}
@@ -1864,26 +1849,26 @@ func TestRetrainHandshake(t *testing.T) {
 				saveHooks(t)
 
 				retrainTriggered := false
-				pciReadLong = func(pci.Dev, int32) uint32 { return lnkCapLBNC }
+				pciReadLong = func(pci.Dev, int32) uint32 { return pci.ExpLnkCapLBNC }
 				pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 					switch addr {
-					case dspCap + offLnkSta:
+					case dspCap + pci.ExpLnkSta:
 						if tc.preTrain {
-							return lnkStaDLAct | lnkStaSpeedGen5 | lnkStaTrain
+							return pci.ExpLnkStaDLActive | lnkStaSpeedGen5 | pci.ExpLnkStaTrain
 						}
-						sta := lnkStaDLAct | lnkStaSpeedGen5
+						sta := pci.ExpLnkStaDLActive | lnkStaSpeedGen5
 						if retrainTriggered && tc.bwMgmtSet {
-							sta |= lnkStaBWMgmt
+							sta |= pci.ExpLnkStaBWMgmt
 						}
 						return sta
-					case uspCap + offLnkSta:
-						return lnkStaDLAct | tc.uspSpeed
+					case uspCap + pci.ExpLnkSta:
+						return pci.ExpLnkStaDLActive | tc.uspSpeed
 					default:
 						return 0
 					}
 				}
 				pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
-					if addr == dspCap+offLnkCtl && val&lnkCtlRetrain != 0 {
+					if addr == dspCap+pci.ExpLnkCtl && val&pci.ExpLnkCtlRetrain != 0 {
 						retrainTriggered = true
 					}
 				}
@@ -1909,32 +1894,32 @@ func TestRetrainHandshake(t *testing.T) {
 		disabledStaPolls := 0
 		pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 			switch addr {
-			case dspCap + offLnkCtl:
+			case dspCap + pci.ExpLnkCtl:
 				if disabled {
-					return lnkCtlDisable
+					return pci.ExpLnkCtlDisable
 				}
 				return 0
-			case dspCap + offLnkSta:
+			case dspCap + pci.ExpLnkSta:
 				if disabled {
 					disabledStaPolls++
 					if disabledStaPolls == 1 {
-						return lnkStaDLAct
+						return pci.ExpLnkStaDLActive
 					}
 					return 0
 				}
-				return lnkStaDLAct | lnkStaSpeedGen5
-			case uspCap + offLnkSta:
+				return pci.ExpLnkStaDLActive | lnkStaSpeedGen5
+			case uspCap + pci.ExpLnkSta:
 				if disabled {
 					return lnkdownUspLnkSta
 				}
-				return lnkStaDLAct | lnkStaSpeedGen5
+				return pci.ExpLnkStaDLActive | lnkStaSpeedGen5
 			default:
 				return 0
 			}
 		}
 		pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
-			if addr == dspCap+offLnkCtl {
-				disabled = (val & lnkCtlDisable) != 0
+			if addr == dspCap+pci.ExpLnkCtl {
+				disabled = (val & pci.ExpLnkCtlDisable) != 0
 			}
 		}
 
@@ -1953,10 +1938,6 @@ func TestRetrainHandshake(t *testing.T) {
 	})
 
 	t.Run("secondaryBusReset toggles SBR while preserving other Bridge Control bits", func(t *testing.T) {
-		const (
-			regBridgeCtl      = int32(0x3e)
-			bridgeCtlBusReset = uint16(0x0040)
-		)
 		origTeardown := Teardownwait
 		Teardownwait = 0
 		t.Cleanup(func() { Teardownwait = origTeardown })
@@ -1970,8 +1951,8 @@ func TestRetrainHandshake(t *testing.T) {
 		}{
 			{name: "sets and clears SBR", orig: 0x0002, wantWrites: []uint16{0x0042, 0x0002}, wantReads: 3},
 			{name: "clears already-set SBR", orig: 0x0043, wantWrites: []uint16{0x0043, 0x0003}, wantReads: 3},
-			{name: "fails if SBR stays low", orig: 0x0003, stuckLow: bridgeCtlBusReset, wantWrites: []uint16{0x0043}, wantReads: 2, wantErr: true},
-			{name: "fails if SBR stays high", orig: 0x0003, stuckHigh: bridgeCtlBusReset, wantWrites: []uint16{0x0043, 0x0003}, wantReads: 3, wantErr: true},
+			{name: "fails if SBR stays low", orig: 0x0003, stuckLow: pci.BridgeCtlBusReset, wantWrites: []uint16{0x0043}, wantReads: 2, wantErr: true},
+			{name: "fails if SBR stays high", orig: 0x0003, stuckHigh: pci.BridgeCtlBusReset, wantWrites: []uint16{0x0043, 0x0003}, wantReads: 3, wantErr: true},
 		}
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1980,17 +1961,17 @@ func TestRetrainHandshake(t *testing.T) {
 				var bridgeWrites []uint16
 				pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 					switch addr {
-					case regBridgeCtl:
+					case pci.RegBridgeCtl:
 						bridgeReads++
 						return bridgeCtl
-					case dspCap + offLnkSta, uspCap + offLnkSta:
-						return lnkStaDLAct | lnkStaSpeedGen5
+					case dspCap + pci.ExpLnkSta, uspCap + pci.ExpLnkSta:
+						return pci.ExpLnkStaDLActive | lnkStaSpeedGen5
 					default:
 						return 0
 					}
 				}
 				pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
-					if addr != regBridgeCtl {
+					if addr != pci.RegBridgeCtl {
 						t.Errorf("unexpected pciWriteWord(0x%x, 0x%04x)", addr, val)
 						return
 					}
@@ -2259,11 +2240,8 @@ type fakeSpeedStepLink struct {
 }
 
 const (
-	fakeDspCap      = int32(0x80)
-	fakeUspCap      = int32(0x40)
-	fakeLnkStaDLAct = uint16(0x2000)
-	fakeLnkStaTrain = uint16(0x0800)
-	fakeLnkCtlRetr  = uint16(0x0020)
+	fakeDspCap = int32(0x80)
+	fakeUspCap = int32(0x40)
 )
 
 func (f *fakeSpeedStepLink) install(t *testing.T) {
@@ -2274,65 +2252,65 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 	})
 	pciReadLong = func(_ pci.Dev, addr int32) uint32 {
 		switch addr {
-		case fakeDspCap + 0x2c:
+		case fakeDspCap + pci.ExpLnkCap2:
 			return f.dspLnkCap2
-		case fakeUspCap + 0x2c:
+		case fakeUspCap + pci.ExpLnkCap2:
 			return f.uspLnkCap2
-		case fakeDspCap + 0x0c:
+		case fakeDspCap + pci.ExpLnkCap:
 			return f.dspLnkCap
-		case fakeUspCap + 0x0c:
+		case fakeUspCap + pci.ExpLnkCap:
 			return f.uspLnkCap
 		}
 		return 0
 	}
 	pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 		switch addr {
-		case fakeDspCap + 0x10:
+		case fakeDspCap + pci.ExpLnkCtl:
 			return f.lnkctl
-		case fakeDspCap + 0x30:
+		case fakeDspCap + pci.ExpLnkCtl2:
 			return f.lnkctl2
-		case fakeDspCap + 0x12:
+		case fakeDspCap + pci.ExpLnkSta:
 			if f.down {
 				f.lastDspSta = 0
 				return 0
 			}
-			f.lastDspSta = fakeLnkStaDLAct | f.speed
+			f.lastDspSta = pci.ExpLnkStaDLActive | f.speed
 			if len(f.queue) > 0 {
 				f.lastDspSta, f.queue = f.queue[0], f.queue[1:]
 			}
 			return f.lastDspSta
-		case fakeUspCap + 0x12:
-			if f.lastDspSta&fakeLnkStaTrain != 0 {
+		case fakeUspCap + pci.ExpLnkSta:
+			if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
 				f.uspMidRetrain++
 			}
 			if f.uspAllOnes || f.down {
 				return 0xffff
 			}
-			return fakeLnkStaDLAct | f.speed
+			return pci.ExpLnkStaDLActive | f.speed
 		}
 		return 0
 	}
 	pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
 		switch addr {
-		case fakeDspCap + 0x30:
+		case fakeDspCap + pci.ExpLnkCtl2:
 			f.lnkctl2 = val
 			f.tlsWrites = append(f.tlsWrites, val)
-		case fakeDspCap + 0x10:
-			if val&fakeLnkCtlRetr == 0 {
+		case fakeDspCap + pci.ExpLnkCtl:
+			if val&pci.ExpLnkCtlRetrain == 0 {
 				f.otherWrites = append(f.otherWrites, addr)
 				return
 			}
-			f.lnkctl = val &^ fakeLnkCtlRetr
+			f.lnkctl = val &^ pci.ExpLnkCtlRetrain
 			f.retrains++
 			if f.dropOnRetrain {
 				f.down = true
 			}
-			old := fakeLnkStaDLAct | f.speed
+			old := pci.ExpLnkStaDLActive | f.speed
 			for i := 0; i < f.stale; i++ {
 				f.queue = append(f.queue, old)
 			}
 			for i := 0; i < f.training; i++ {
-				f.queue = append(f.queue, old|fakeLnkStaTrain)
+				f.queue = append(f.queue, old|pci.ExpLnkStaTrain)
 			}
 			if tls := f.lnkctl2 & 0xf; !f.refuse[tls] {
 				f.speed = tls
@@ -2497,7 +2475,7 @@ func TestSpeedStep(t *testing.T) {
 		// The USP stops responding once the Gen3 step has timed out.
 		origReadWord := pciReadWord
 		pciReadWord = func(dev pci.Dev, addr int32) uint16 {
-			if addr == fakeUspCap+0x12 && f.retrains == 2 && f.lnkctl2 == 0x0025 {
+			if addr == fakeUspCap+pci.ExpLnkSta && f.retrains == 2 && f.lnkctl2 == 0x0025 {
 				return 0xffff
 			}
 			return origReadWord(dev, addr)
@@ -2555,8 +2533,8 @@ func TestSpeedStep(t *testing.T) {
 		// with Link Training set while reporting Current Link Speed 5 (== startSpeed).
 		origReadWord := pciReadWord
 		pciReadWord = func(dev pci.Dev, addr int32) uint16 {
-			if addr == fakeDspCap+0x12 && f.retrains == 1 && f.lnkctl2 == 0x0025 {
-				return fakeLnkStaDLAct | fakeLnkStaTrain | 5
+			if addr == fakeDspCap+pci.ExpLnkSta && f.retrains == 1 && f.lnkctl2 == 0x0025 {
+				return pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5
 			}
 			return origReadWord(dev, addr)
 		}
@@ -2576,8 +2554,8 @@ func TestSpeedStep(t *testing.T) {
 		f := newGen5FakeLink(t)
 		origReadWord := pciReadWord
 		pciReadWord = func(dev pci.Dev, addr int32) uint16 {
-			if addr == fakeDspCap+0x12 {
-				return fakeLnkStaDLAct | fakeLnkStaTrain | 5
+			if addr == fakeDspCap+pci.ExpLnkSta {
+				return pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5
 			}
 			return origReadWord(dev, addr)
 		}
@@ -2602,11 +2580,11 @@ func TestSpeedStep(t *testing.T) {
 		origReadWord := pciReadWord
 		step1Settled := false
 		pciReadWord = func(dev pci.Dev, addr int32) uint16 {
-			if addr == fakeUspCap+0x12 && f.retrains == 1 {
+			if addr == fakeUspCap+pci.ExpLnkSta && f.retrains == 1 {
 				step1Settled = true
 			}
-			if addr == fakeDspCap+0x12 && step1Settled && f.lnkctl2 == 0x0021 {
-				return fakeLnkStaDLAct | fakeLnkStaTrain | 1
+			if addr == fakeDspCap+pci.ExpLnkSta && step1Settled && f.lnkctl2 == 0x0021 {
+				return pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 1
 			}
 			return origReadWord(dev, addr)
 		}
@@ -2633,8 +2611,8 @@ func TestSpeedStep(t *testing.T) {
 		f := newGen5FakeLink(t)
 		origReadWord := pciReadWord
 		pciReadWord = func(dev pci.Dev, addr int32) uint16 {
-			if addr == fakeUspCap+0x12 && f.lnkctl2 == 0x0021 {
-				return fakeLnkStaDLAct | 5
+			if addr == fakeUspCap+pci.ExpLnkSta && f.lnkctl2 == 0x0021 {
+				return pci.ExpLnkStaDLActive | 5
 			}
 			return origReadWord(dev, addr)
 		}

@@ -32,10 +32,6 @@ import (
 )
 
 func TestCreateReceiver(t *testing.T) {
-	const (
-		retimer   = 0x0040 // pci.ExpLnkSta2Retimer
-		retimers2 = 0x0080 // pci.ExpLnkSta2TwoRetimers
-	)
 	testCases := []struct {
 		name    string
 		rec     lmtpb.LinkMargin_ReceiverEnum
@@ -54,13 +50,13 @@ func TestCreateReceiver(t *testing.T) {
 		{
 			name:    "broadcast",
 			rec:     lmtpb.LinkMargin_R_BROADCAST0,
-			lnkSta2: retimer | retimers2,
+			lnkSta2: pci.ExpLnkSta2Retimer | pci.ExpLnkSta2TwoRetimers,
 			wantNil: true,
 		},
 		{
 			name:    "reserved",
 			rec:     lmtpb.LinkMargin_R_RESERVED,
-			lnkSta2: retimer | retimers2,
+			lnkSta2: pci.ExpLnkSta2Retimer | pci.ExpLnkSta2TwoRetimers,
 			wantNil: true,
 		},
 		{
@@ -71,7 +67,7 @@ func TestCreateReceiver(t *testing.T) {
 		{
 			name:            "B2 with retimer",
 			rec:             lmtpb.LinkMargin_R_RTU_B2,
-			lnkSta2:         retimer,
+			lnkSta2:         pci.ExpLnkSta2Retimer,
 			indErrorSampler: true,
 			wantHwinfo:      "BDF=invalid;RX=RTU_B2",
 			wantLanes:       4,
@@ -80,13 +76,13 @@ func TestCreateReceiver(t *testing.T) {
 		{
 			name:    "D4 without 2 retimers",
 			rec:     lmtpb.LinkMargin_R_RTU_D4,
-			lnkSta2: retimer,
+			lnkSta2: pci.ExpLnkSta2Retimer,
 			wantNil: true,
 		},
 		{
 			name:       "D4 with 2 retimers",
 			rec:        lmtpb.LinkMargin_R_RTU_D4,
-			lnkSta2:    retimer | retimers2,
+			lnkSta2:    pci.ExpLnkSta2Retimer | pci.ExpLnkSta2TwoRetimers,
 			wantHwinfo: "BDF=invalid;RX=RTU_D4",
 			wantLanes:  4,
 		},
