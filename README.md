@@ -30,7 +30,7 @@ test explores the error rate both timing-wise and voltage-wise. Here's a
 - Eye-size checking or Eye-corner offset checking
 - [OCP-Diag](https://github.com/opencomputeproject/ocp-diag-core/tree/main/json_spec) compliant artifact streaming
 - Supports both x86 and ARM
-- Linux-only: LMT uses the pciutils lib, which is behind the lspci and setpci tools.
+- Linux-only: LMT accesses PCIe configuration space directly via Linux sysfs (`/sys/bus/pci/devices`).
 
 A [lmt.proto](lmt.proto) specifies all aspects of the test, as well as logging the test result. The
 top-level `LinkMargin` message specifies the PCIe link(s) to test through
@@ -75,11 +75,8 @@ Version: 1.0 : Not user friendly yet, but useful to those who understand it.
 ```
 bazel build -c opt :lmt
 
-bazel build //:lmt --define pci_link=dynamic
-
-export USE_BAZEL_VERSION=7.5.0
 bazel build -c opt :lmt \
-  --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64_cgo  # ARM support
+  --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64  # ARM support
 
 
 bazel-bin/lmt_/lmt \
@@ -93,12 +90,10 @@ bazel-bin/lmt_/lmt \
 
 ## Bazel Compatibility
 
-This project defaults to **Bazel 7.5.0** (via `USE_BAZEL_VERSION` in test scripts) to support ARM cross-compilation out of the box.
-
-If you wish to use **Bazel 9+**:
-1. Open `MODULE.bazel`.
-2. Comment out the `toolchains_arm_gnu` dependency and registration (the "ARM cross compilation toolchains" section) due to incompatibility.
-3. You will be able to build for x86 using Bazel 9+, but ARM cross-compilation will be disabled.
+This project is pure Go and builds with Bzlmod (tested with **Bazel 7.5.0** in
+CI via `USE_BAZEL_VERSION`). ARM64 cross-compilation uses
+`--platforms=@io_bazel_rules_go//go/toolchain:linux_arm64` and does not require
+a C/C++ cross-toolchain.
 
 
 ## Test Spec and Result Examples

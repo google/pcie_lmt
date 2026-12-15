@@ -28,7 +28,7 @@ sudo npm install -g @bazel/bazelisk
 USE_BAZEL_VERSION=7.5.0 bazelisk build -c opt ltt:ltt
 
 USE_BAZEL_VERSION=7.5.0 bazelisk build -c opt ltt:ltt \
-  --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64_cgo  # ARM support
+  --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64  # ARM support
 
 USE_BAZEL_VERSION=7.5.0 bazelisk run -c opt ltt:ltt -- -h
 

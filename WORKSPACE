@@ -92,14 +92,6 @@ http_archive(
 )
 
 http_archive(
-    name = "pciutils",
-    build_file = "@//:pciutils.BUILD",
-    sha256 = "e579d87f1afe2196db7db648857023f80adb500e8194c4488c8b47f9a238c1c6",
-    strip_prefix = "pciutils-3.10.0",
-    url = "https://github.com/pciutils/pciutils/archive/refs/tags/v3.10.0.tar.gz",
-)
-
-http_archive(
     name = "com_github_gflags_gflags",
     sha256 = "34af2f15cf7367513b352bdcd2493ab14ce43692d2dcd9dfc499492966c64dcf",
     strip_prefix = "gflags-2.2.2",

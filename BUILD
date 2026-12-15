@@ -20,12 +20,6 @@ load("@rules_proto//proto:defs.bzl", "proto_library")
 # gazelle:prefix local/pcie_lmt
 gazelle(name = "gazelle")
 
-config_setting(
-    name = "dynamic_libpci",
-    define_values = {"pci_link": "dynamic"},
-    visibility = ["//visibility:public"],
-)
-
 proto_library(
     name = "lmt_proto",
     srcs = ["lmt.proto"],
@@ -86,8 +80,7 @@ go_test(
 
 # USE_BAZEL_VERSION=7.5.0 bazelisk \
 # bazel build //:lmt \
-#   --define pci_link=dynamic \
-#   --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64_cgo
+#   --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64
 go_binary(
     name = "lmt",
     srcs = ["lmt.go"],
