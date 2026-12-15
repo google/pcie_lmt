@@ -41,8 +41,9 @@ const (
 	// ErrCapChainLoop indicates the capability linked list loops back on itself.
 	ErrCapChainLoop
 	// ErrInvalidSpeedStep indicates M_SPEED_STEP steps that cannot be trained: no step is in the
-	// Supported Link Speeds Vector of both ends of the link, or a step does not change the link
-	// speed, so its retrain would not be observable.
+	// Supported Link Speeds Vector of both ends of the link, a step does not change the link
+	// speed (so its retrain would not be observable), or a step below Gen 3 is requested on an
+	// active CXL link.
 	ErrInvalidSpeedStep
 	// ErrNoSupportedLinkSpeeds indicates a port whose Link Capabilities 2 Register has no Supported
 	// Link Speeds Vector, so M_SPEED_STEP cannot tell which speeds it supports.

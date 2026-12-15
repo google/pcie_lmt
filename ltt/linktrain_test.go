@@ -4628,3 +4628,350 @@ func TestSilentFalsePassHardening(t *testing.T) {
 		})
 	}
 }
+
+type fakeExtCapPort struct {
+	longs map[int32]uint32
+	words map[int32]uint16
+}
+
+func makeMultiDVSECFlexBusPort(fbSta uint16) fakeExtCapPort {
+	return fakeExtCapPort{
+		longs: map[int32]uint32{
+			PcieExtCapStart: (0x140 << 20) | pci.ExtCapIDDVSEC, // Non-CXL vendor DVSEC (0x177d).
+			0x104:           (0x00c << 20) | 0x177d,            // Vendor 0x177d, Len 0x0c.
+			0x140:           (0x180 << 20) | pci.ExtCapIDDVSEC, // CXL DVSEC ID 0x0008 (Register Locator).
+			0x144:           (0x024 << 20) | 0x1e98,            // Vendor 0x1e98, Len 0x24.
+			0x180:           (0x1c0 << 20) | pci.ExtCapIDDVSEC, // CXL DVSEC ID 0x0000 (CXL Device).
+			0x184:           (0x038 << 20) | 0x1e98,            // Vendor 0x1e98, Len 0x38.
+			0x1c0:           (0x000 << 20) | pci.ExtCapIDDVSEC, // CXL Flex Bus Port DVSEC (0x1e98:0x0007).
+			0x1c4:           (0x020 << 20) | 0x1e98,            // Vendor 0x1e98, Len 0x20.
+		},
+		words: map[int32]uint16{
+			0x148: 0x0008,
+			0x188: 0x0000,
+			0x1c8: 0x0007,
+			0x1ce: fbSta,
+		},
+	}
+}
+
+type extCapTrace struct {
+	reads         []int
+	uspMidRetrain int
+}
+
+func installExtCapPorts(t *testing.T, f *fakeSpeedStepLink, ports ...fakeExtCapPort) *extCapTrace {
+	t.Helper()
+	origRL, origRW := pciReadLong, pciReadWord
+	t.Cleanup(func() { pciReadLong, pciReadWord = origRL, origRW })
+	trace := &extCapTrace{reads: make([]int, len(ports))}
+	idx := -1
+	record := func() {
+		if idx >= 0 && idx < len(trace.reads) {
+			trace.reads[idx]++
+		}
+		if f != nil && idx%2 == 1 && f.lastDspSta&pci.ExpLnkStaTrain != 0 {
+			trace.uspMidRetrain++
+		}
+	}
+	pciReadLong = func(dev pci.Dev, addr int32) uint32 {
+		if addr >= PcieExtCapStart {
+			if addr == PcieExtCapStart {
+				idx++
+			}
+			record()
+			if idx >= 0 && idx < len(ports) {
+				return ports[idx].longs[addr]
+			}
+			return 0
+		}
+		return origRL(dev, addr)
+	}
+	pciReadWord = func(dev pci.Dev, addr int32) uint16 {
+		if addr >= PcieExtCapStart {
+			record()
+			if idx >= 0 && idx < len(ports) {
+				return ports[idx].words[addr]
+			}
+			return 0
+		}
+		return origRW(dev, addr)
+	}
+	return trace
+}
+
+func TestFindCXLFlexBusDVSEC(t *testing.T) {
+	tests := []struct {
+		name     string
+		port     fakeExtCapPort
+		wantOff  int32
+		wantCode TrainErrorCode
+		wantSub  string
+	}{
+		{name: "multi-DVSEC finds 0x1e98:0x0007 after non-CXL and non-FlexBus DVSECs", port: makeMultiDVSECFlexBusPort(0x0026), wantOff: 0x1c0},
+		{name: "no ext caps at 0x100", port: fakeExtCapPort{}, wantOff: 0},
+		{
+			name: "only non-CXL and non-FlexBus DVSECs",
+			port: fakeExtCapPort{
+				longs: map[int32]uint32{0x100: (0x140 << 20) | pci.ExtCapIDDVSEC, 0x104: (0x010 << 20) | 0x177d, 0x140: pci.ExtCapIDDVSEC, 0x144: (0x020 << 20) | 0x1e98},
+				words: map[int32]uint16{0x148: 0x0008},
+			},
+			wantOff: 0,
+		},
+		{name: "ext-cap header 0xFFFFFFFF", port: fakeExtCapPort{longs: map[int32]uint32{0x100: 0xFFFFFFFF}}, wantCode: ErrLinkDown, wantSub: "0xFFFFFFFF"},
+		{name: "DVSEC header 1 0xFFFFFFFF", port: fakeExtCapPort{longs: map[int32]uint32{0x100: pci.ExtCapIDDVSEC, 0x104: 0xFFFFFFFF}}, wantCode: ErrLinkDown, wantSub: "DVSEC header 1"},
+		{name: "DVSEC header 2 0xFFFF", port: fakeExtCapPort{longs: map[int32]uint32{0x100: pci.ExtCapIDDVSEC, 0x104: (0x020 << 20) | 0x1e98}, words: map[int32]uint16{0x108: 0xFFFF}}, wantCode: ErrLinkDown, wantSub: "DVSEC header 2"},
+		{name: "ext-cap loop", port: fakeExtCapPort{longs: map[int32]uint32{0x100: (0x140 << 20) | 0x0001, 0x140: (0x100 << 20) | 0x0002}}, wantCode: ErrCapChainLoop, wantSub: "loops at 0x100"},
+		{name: "unaligned ext-cap pointer", port: fakeExtCapPort{longs: map[int32]uint32{0x100: (0x141 << 20) | 0x0001}}, wantCode: ErrCapChainUnaligned, wantSub: "unaligned pointer"},
+		{name: "out-of-range ext-cap pointer", port: fakeExtCapPort{longs: map[int32]uint32{0x100: (0x080 << 20) | 0x0001}}, wantSub: "offset out of range"},
+		{name: "truncated Flex Bus Port DVSEC Len < 0x10", port: fakeExtCapPort{longs: map[int32]uint32{0x100: pci.ExtCapIDDVSEC, 0x104: (0x00c << 20) | 0x1e98}, words: map[int32]uint16{0x108: 0x0007}}, wantSub: "truncated length"},
+		{name: "truncated CXL DVSEC Len < 0x0a", port: fakeExtCapPort{longs: map[int32]uint32{0x100: pci.ExtCapIDDVSEC, 0x104: (0x008 << 20) | 0x1e98}}, wantSub: "truncated length"},
+		{name: "DVSEC exceeds 4KiB config space", port: fakeExtCapPort{longs: map[int32]uint32{0x100: (0xff8 << 20) | 0x0001, 0xff8: pci.ExtCapIDDVSEC}}, wantSub: "exceeds extended config space"},
+		{
+			name: "Flex Bus Port DVSEC at 0xff4 exceeds 4KiB config space",
+			port: fakeExtCapPort{
+				longs: map[int32]uint32{0x100: (0xff4 << 20) | 0x0001, 0xff4: pci.ExtCapIDDVSEC, 0xff8: (0x020 << 20) | 0x1e98},
+				words: map[int32]uint16{0xffc: 0x0007},
+			},
+			wantSub: "CXL Flex Bus Port DVSEC at 0xff4 on device none exceeds extended config space",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			installExtCapPorts(t, nil, tc.port)
+			got, err := findCXLFlexBusDVSEC(pci.Dev{})
+			if tc.wantSub == "" {
+				if err != nil || got != tc.wantOff {
+					t.Fatalf("findCXLFlexBusDVSEC() = (0x%x, %v), want (0x%x, nil)", got, err, tc.wantOff)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("findCXLFlexBusDVSEC() err = %v, want substring %q", err, tc.wantSub)
+			}
+			if tc.wantCode != ErrNone && !errors.Is(err, &TrainError{Code: tc.wantCode}) {
+				t.Errorf("findCXLFlexBusDVSEC() err = %v, want TrainError{%v}", err, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestSpeedStepCXLGuard(t *testing.T) {
+	cxlPort := makeMultiDVSECFlexBusPort
+	assertNoWrites := func(t *testing.T, f *fakeSpeedStepLink) {
+		t.Helper()
+		if len(f.tlsWrites) != 0 || f.retrains != 0 || len(f.otherWrites) != 0 || len(f.devCtl2Writes) != 0 {
+			t.Errorf("wrote config space (tls=%#04x retrains=%d devCtl2=%v other=%#x), want none", f.tlsWrites, f.retrains, f.devCtl2Writes, f.otherWrites)
+		}
+	}
+	if got := portBDF(pci.Dev{}, ""); got != "none" {
+		t.Errorf(`portBDF(invalid, "") = %q, want "none"`, got)
+	}
+
+	t.Run("rejects active CXL below Gen 3 across FBSta bits, roles, and step configs", func(t *testing.T) {
+		roles := []struct {
+			name, role, bdf string
+			ports           func(uint16) []fakeExtCapPort
+		}{
+			{"DSP", "DSP", "0000:01:01.0", func(s uint16) []fakeExtCapPort { return []fakeExtCapPort{cxlPort(s), {}} }},
+			{"USP", "USP", "0000:02:00.0", func(s uint16) []fakeExtCapPort { return []fakeExtCapPort{{}, cxlPort(s)} }},
+			{"Both", "DSP", "0000:01:01.0", func(s uint16) []fakeExtCapPort { return []fakeExtCapPort{cxlPort(s), cxlPort(s)} }},
+		}
+		stepCases := []struct {
+			name    string
+			steps   []int32
+			wantGen string
+		}{
+			{"1-3-4-5", []int32{1, 3, 4, 5}, "Gen 1"},
+			{"2-5", []int32{2, 5}, "Gen 2"},
+		}
+		for _, fbSta := range []uint16{0x0026, 0x0001, 0x0002, 0x0004} {
+			for _, rc := range roles {
+				for _, sc := range stepCases {
+					t.Run(fmt.Sprintf("FBSta=%#04x/%s/%s", fbSta, rc.name, sc.name), func(t *testing.T) {
+						f := newGen5FakeLink(t)
+						installExtCapPorts(t, f, rc.ports(fbSta)...)
+						err := newSpeedStepLinktest(sc.steps...).speedStep()
+						if !errors.Is(err, &TrainError{Code: ErrInvalidSpeedStep}) {
+							t.Fatalf("speedStep() err = %v, want ErrInvalidSpeedStep", err)
+						}
+						for _, sub := range []string{rc.role, rc.bdf, fmt.Sprintf("0x%04x", fbSta), sc.wantGen} {
+							if !strings.Contains(err.Error(), sub) {
+								t.Errorf("speedStep() err = %q, want substring %q", err.Error(), sub)
+							}
+						}
+						assertNoWrites(t, f)
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("allows Gen3+ on active CXL and <Gen3 on pure-PCIe or FBSta=0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			ports          []fakeExtCapPort
+			steps          []int32
+			stubHeaderType bool
+		}{
+			{"active CXL allows [3,4,5]", []fakeExtCapPort{cxlPort(0x0026), cxlPort(0x0026)}, []int32{3, 4, 5}, false},
+			{"pure-PCIe on CXL RP (FBSta=0) allows [1,3,4,5]", []fakeExtCapPort{cxlPort(0x0000), cxlPort(0x0000)}, []int32{1, 3, 4, 5}, false},
+			{"no DVSEC at 0x100 allows [1,3,4,5]", []fakeExtCapPort{{}, {}}, []int32{1, 3, 4, 5}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newGen5FakeLink(t)
+				installExtCapPorts(t, f, tc.ports...)
+				if tc.stubHeaderType {
+					// Return PCI Header Type 0x01 (Type 1 bridge) at 0x0e so ignoring dvsecOff == 0 falsely trips FBSta[0].
+					origRW := pciReadWord
+					pciReadWord = func(dev pci.Dev, addr int32) uint16 {
+						if addr == 0x0e {
+							return 0x0001
+						}
+						return origRW(dev, addr)
+					}
+				}
+				if err := newSpeedStepLinktest(tc.steps...).speedStep(); err != nil {
+					t.Fatalf("speedStep() unexpected error: %v", err)
+				}
+				if f.retrains != len(tc.steps) {
+					t.Errorf("retrains = %d, want %d", f.retrains, len(tc.steps))
+				}
+			})
+		}
+	})
+
+	t.Run("propagates FBSta=0xFFFF and broken chain errors with zero writes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			port     fakeExtCapPort
+			wantCode TrainErrorCode
+			wantSub  string
+		}{
+			{"FBSta 0xFFFF", cxlPort(0xFFFF), ErrLinkDown, "at 0x1ce read 0xffff"},
+			{"ext-cap 0xFFFFFFFF", fakeExtCapPort{longs: map[int32]uint32{0x100: 0xFFFFFFFF}}, ErrLinkDown, "0xFFFFFFFF"},
+			{"ext-cap loop", fakeExtCapPort{longs: map[int32]uint32{0x100: (0x140 << 20) | 0x0001, 0x140: (0x100 << 20) | 0x0002}}, ErrCapChainLoop, "loops at 0x100"},
+			{"unaligned ext-cap", fakeExtCapPort{longs: map[int32]uint32{0x100: (0x141 << 20) | 0x0001}}, ErrCapChainUnaligned, "unaligned pointer"},
+			{"out-of-range ext-cap", fakeExtCapPort{longs: map[int32]uint32{0x100: (0x080 << 20) | 0x0001}}, ErrNone, "offset out of range"},
+			{"truncated DVSEC", fakeExtCapPort{longs: map[int32]uint32{0x100: pci.ExtCapIDDVSEC, 0x104: (0x00c << 20) | 0x1e98}, words: map[int32]uint16{0x108: 0x0007}}, ErrNone, "truncated length"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newGen5FakeLink(t)
+				installExtCapPorts(t, f, tc.port, fakeExtCapPort{})
+				err := newSpeedStepLinktest(1, 3, 4, 5).speedStep()
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("speedStep() err = %v, want substring %q", err, tc.wantSub)
+				}
+				if tc.wantCode != ErrNone && !errors.Is(err, &TrainError{Code: tc.wantCode}) {
+					t.Errorf("speedStep() err = %v, want TrainError{%v}", err, tc.wantCode)
+				}
+				assertNoWrites(t, f)
+			})
+		}
+	})
+
+	t.Run("RunContext rejects link 2 active CXL upfront without mutating link 1", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		lt1, lt2 := newSpeedStepLinktest(1, 3, 4, 5), newSpeedStepLinktest(1, 3, 4, 5)
+		lt1.Cfg.Iterations, lt2.Cfg.Iterations = 1, 1
+		lt2.Cfg.DspBdf, lt2.Cfg.UspBdf = proto.String("0000:03:01.0"), proto.String("0000:04:00.0")
+		installExtCapPorts(t, f, cxlPort(0x0000), cxlPort(0x0000), cxlPort(0x0000), cxlPort(0x0026))
+		stubLinkTrainEnv(t, []*Linktest{lt1, lt2})
+		ocpStarted := false
+		ocpTestRunStart = func(*pb.LinkTrain) { ocpStarted = true }
+		cfg := &pb.LinkTrain{
+			LinkTarget:        &pb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+			Method:            pb.LinkTrain_M_SPEED_STEP,
+			SpeedStep:         &pb.LinkTrain_SpeedStepConfig{Speeds: []int32{1, 3, 4, 5}},
+			CompletionTimeout: pb.LinkTrain_CTO_MS260_TO_MS900,
+		}
+		pass, err := RunContext(t.Context(), cfg)
+		if pass || !errors.Is(err, &TrainError{Code: ErrInvalidSpeedStep}) {
+			t.Fatalf("RunContext() = (%v, %v), want (false, ErrInvalidSpeedStep)", pass, err)
+		}
+		for _, sub := range []string{"USP", "0000:04:00.0", "0x0026", "Gen 1"} {
+			if !strings.Contains(err.Error(), sub) {
+				t.Errorf("RunContext() err = %q, want substring %q", err.Error(), sub)
+			}
+		}
+		if ocpStarted {
+			t.Error("ocpTestRunStart was called despite upfront CXL guard rejection")
+		}
+		assertNoWrites(t, f)
+	})
+
+	t.Run("empty steps fails via supportedSpeedSteps without CXL DVSEC scan or writes", func(t *testing.T) {
+		f := newGen5FakeLink(t)
+		trace := installExtCapPorts(t, f, cxlPort(0x0026), cxlPort(0x0026))
+		err := newSpeedStepLinktest().speedStep()
+		if !errors.Is(err, &TrainError{Code: ErrInvalidSpeedStep}) || !strings.Contains(err.Error(), "none of the speed steps []") {
+			t.Fatalf("speedStep() err = %v, want ErrInvalidSpeedStep from supportedSpeedSteps", err)
+		}
+		if trace.reads[0] != 0 || trace.reads[1] != 0 {
+			t.Errorf("ext-cap reads = %v, want [0 0]", trace.reads)
+		}
+		assertNoWrites(t, f)
+	})
+
+	t.Run("RunContext gates USP CXL ext-cap scan on DSP L0", func(t *testing.T) {
+		cfg := &pb.LinkTrain{
+			LinkTarget: &pb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+			Method:     pb.LinkTrain_M_SPEED_STEP,
+			SpeedStep:  &pb.LinkTrain_SpeedStepConfig{Speeds: []int32{1, 3, 4, 5}},
+		}
+		t.Run("DL_Active=0 returns ErrLinkDown with zero USP ext-cap reads", func(t *testing.T) {
+			f := newGen5FakeLink(t)
+			f.down = true
+			trace := installExtCapPorts(t, f, cxlPort(0x0000), cxlPort(0x0026))
+			lt := newSpeedStepLinktest(1, 3, 4, 5)
+			lt.Cfg.Iterations = 1
+			stubLinkTrainEnv(t, []*Linktest{lt})
+			ocpStarted := false
+			ocpTestRunStart = func(*pb.LinkTrain) { ocpStarted = true }
+			pass, err := RunContext(t.Context(), cfg)
+			if pass || !errors.Is(err, &TrainError{Code: ErrLinkDown}) {
+				t.Fatalf("RunContext() = (%v, %v), want (false, ErrLinkDown)", pass, err)
+			}
+			if trace.reads[1] != 0 || f.uspReads != 0 || ocpStarted {
+				t.Errorf("uspExtReads=%d uspReads=%d ocpStarted=%v, want 0/0/false", trace.reads[1], f.uspReads, ocpStarted)
+			}
+			assertNoWrites(t, f)
+		})
+		t.Run("stuck LT=1 returns ErrLinkUpTimeout with zero USP ext-cap reads", func(t *testing.T) {
+			f := newGen5FakeLink(t)
+			f.constDsp = pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5
+			f.lastDspSta = f.constDsp
+			trace := installExtCapPorts(t, f, cxlPort(0x0000), cxlPort(0x0026))
+			lt := newSpeedStepLinktest(1, 3, 4, 5)
+			lt.linkUpTimeout = 5 * time.Millisecond
+			lt.Cfg.Iterations = 1
+			stubLinkTrainEnv(t, []*Linktest{lt})
+			pass, err := RunContext(t.Context(), cfg)
+			if pass || !errors.Is(err, &TrainError{Code: ErrLinkUpTimeout}) {
+				t.Fatalf("RunContext() = (%v, %v), want (false, ErrLinkUpTimeout)", pass, err)
+			}
+			if trace.reads[1] != 0 || trace.uspMidRetrain != 0 || f.uspReads != 0 {
+				t.Errorf("uspExtReads=%d mid=%d uspReads=%d, want 0/0/0", trace.reads[1], trace.uspMidRetrain, f.uspReads)
+			}
+			assertNoWrites(t, f)
+		})
+		t.Run("transient LT=1 waits for L0 before scanning active CXL USP", func(t *testing.T) {
+			f := newGen5FakeLink(t)
+			f.lastDspSta = pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5
+			f.queue = []uint16{pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, pci.ExpLnkStaDLActive | 5}
+			trace := installExtCapPorts(t, f, cxlPort(0x0000), cxlPort(0x0026))
+			lt := newSpeedStepLinktest(1, 3, 4, 5)
+			lt.Cfg.Iterations = 1
+			stubLinkTrainEnv(t, []*Linktest{lt})
+			pass, err := RunContext(t.Context(), cfg)
+			if pass || !errors.Is(err, &TrainError{Code: ErrInvalidSpeedStep}) {
+				t.Fatalf("RunContext() = (%v, %v), want (false, ErrInvalidSpeedStep)", pass, err)
+			}
+			if trace.uspMidRetrain != 0 || trace.reads[1] == 0 || f.dspReads != 3 || f.uspMidRetrain != 0 {
+				t.Errorf("uspMidRetrain=%d uspExtReads=%d dspReads=%d f.uspMidRetrain=%d, want 0/>0/3/0",
+					trace.uspMidRetrain, trace.reads[1], f.dspReads, f.uspMidRetrain)
+			}
+			assertNoWrites(t, f)
+		})
+	})
+}

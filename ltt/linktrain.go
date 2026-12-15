@@ -76,9 +76,15 @@ const (
 	// PcieExtCapStart is the starting offset of the PCIe Extended Capabilities in Config Space.
 	//
 	// See PCIe Spec 6.4 Ch. 7.6.1 Extended Capabilities in Configuration Space.
-	PcieExtCapStart    = 0x100
-	configSpaceSize    = 0x100
-	extConfigSpaceSize = 0x1000
+	PcieExtCapStart = pci.ExtCapStart
+
+	// CXL Flex Bus Port DVSEC constants per PCIe Base Spec 6.4 Sec. 7.9.6 and CXL Spec Sec. 8.2.1.3.
+	cxlDVSECVendorID       = uint16(0x1e98)
+	cxlFlexBusPortDVSECID  = uint16(0x0007)
+	cxlFlexBusMinLen       = uint16(0x10)
+	cxlFlexBusStatusOffset = int32(0x0e)
+	cxlFlexBusActiveMask   = uint16(0x0007) // Cache_Enabled (bit 0) | IO_Enabled (bit 1) | Mem_Enabled (bit 2).
+	cxlMinSpeedStep        = int32(3)       // Gen 3 (8.0 GT/s).
 
 	deviceUnresponsiveVerdict = "ltt-device-unresponsive"
 )
@@ -483,6 +489,9 @@ func (lt *Linktest) speedStep() (err error) {
 	if err != nil {
 		return err
 	}
+	if err := lt.validateCXLSpeedSteps(lt.Cfg.GetSpeedStep().GetSpeeds()); err != nil {
+		return err
+	}
 	startSpeed := dspLnkSta & pci.ExpLnkStaSpeedMask
 	lnkctl2Addr := lt.dspPCIeCapOffset + pci.ExpLnkCtl2
 	origLnkctl2 := pciReadWord(lt.Dsp, lnkctl2Addr)
@@ -716,7 +725,7 @@ var getPCIeCapOffset = func(dev pci.Dev) (int32, *TrainError) {
 		nextPos         = 8
 	)
 	// Tracks if a loop occur in the linked list.
-	var been [configSpaceSize]bool
+	var been [pci.ConfigSpaceSize]bool
 	for addr := int32(pciReadByte(dev, capabilityStart)); addr != 0; {
 		if addr&3 != 0 {
 			return 0, &TrainError{Code: ErrCapChainUnaligned,
@@ -741,43 +750,136 @@ var getPCIeCapOffset = func(dev pci.Dev) (int32, *TrainError) {
 		Message: fmt.Sprintf("PCIe capability header not found on device %s", devBDF(dev))}
 }
 
-// getPCIeExtCapOffset scans the PCIe extended capability linked list for the specified Extended Capability ID.
-// Refers to PCIe Base Specification 6.4 Chapter 9.4.
-//
-// Returns address 0 to indicate the ext capability is not in the linked list.
-var getPCIeExtCapOffset = func(dev pci.Dev, wantExtCapID uint16) (int32, error) {
-	var been [extConfigSpaceSize]bool
+// walkPCIeExtCaps traverses the PCIe extended capability linked list starting at PcieExtCapStart,
+// invoking visit for each valid entry until visit returns stop=true or an error.
+// Refers to PCIe Base Specification 6.4 Chapter 7.6.1.
+func walkPCIeExtCaps(dev pci.Dev, visit func(addr int32, capID uint16) (bool, error)) error {
+	var been [pci.ExtConfigSpaceSize]bool
 	// PCIe Extended Capability header is 32 bits (4 bytes).
 	//   - Bits 15:0: PCIe Extended Capability ID.
 	//   - Bits 19:16: Capability Version.
 	//   - Bits 31:20: Next PCIe Extended Capability Pointer.
 	for addr := int32(PcieExtCapStart); addr != 0; {
 		if addr&0b11 != 0 {
-			return 0, fmt.Errorf("Capability chain broken at 0x%x on device %s (unaligned pointer)", addr, devBDF(dev))
+			return &TrainError{
+				Code:    ErrCapChainUnaligned,
+				Message: fmt.Sprintf("Capability chain broken at 0x%x on device %s (unaligned pointer)", addr, devBDF(dev)),
+			}
 		}
 		hdr := pciReadLong(dev, addr)
 		if hdr == 0xFFFFFFFF {
-			return 0, fmt.Errorf("Capability chain broken at 0x%x on device %s (read 0xFFFFFFFF)", addr, devBDF(dev))
+			return &TrainError{
+				Code:    ErrLinkDown,
+				Message: fmt.Sprintf("Capability chain broken at 0x%x on device %s (read 0xFFFFFFFF)", addr, devBDF(dev)),
+			}
 		}
-		gotExtCapID := uint16(hdr & 0xFFFF)
-		if gotExtCapID == wantExtCapID {
-			return addr, nil
+		stop, err := visit(addr, uint16(hdr&0xFFFF))
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
 		}
 		been[addr] = true
 		nextOffset := int32((hdr >> 20) & 0xFFF)
 		if nextOffset == 0 {
 			break // End of the extended capability linked list.
 		}
-		if nextOffset < PcieExtCapStart || nextOffset >= extConfigSpaceSize {
-			return 0, fmt.Errorf("Capability chain broken at 0x%x on device %s (offset out of range [0x%x, 0x%x))",
-				nextOffset, devBDF(dev), PcieExtCapStart, extConfigSpaceSize)
+		if nextOffset < PcieExtCapStart || nextOffset >= pci.ExtConfigSpaceSize {
+			return fmt.Errorf("Capability chain broken at 0x%x on device %s (offset out of range [0x%x, 0x%x))",
+				nextOffset, devBDF(dev), PcieExtCapStart, pci.ExtConfigSpaceSize)
 		}
 		if been[nextOffset] {
-			return 0, fmt.Errorf("Capability chain loops at 0x%x on device %s", nextOffset, devBDF(dev))
+			return &TrainError{
+				Code:    ErrCapChainLoop,
+				Message: fmt.Sprintf("Capability chain loops at 0x%x on device %s", nextOffset, devBDF(dev)),
+			}
 		}
 		addr = nextOffset
 	}
-	return 0, nil // Return address 0 to indicate the ext capability is not in the linked list.
+	return nil
+}
+
+// getPCIeExtCapOffset scans the PCIe extended capability linked list for the specified Extended Capability ID.
+// Refers to PCIe Base Specification 6.4 Chapter 9.4.
+//
+// Returns address 0 to indicate the ext capability is not in the linked list.
+var getPCIeExtCapOffset = func(dev pci.Dev, wantExtCapID uint16) (int32, error) {
+	var found int32
+	if err := walkPCIeExtCaps(dev, func(addr int32, capID uint16) (bool, error) {
+		if capID == wantExtCapID {
+			found = addr
+			return true, nil
+		}
+		return false, nil
+	}); err != nil {
+		return 0, err
+	}
+	return found, nil
+}
+
+// findCXLFlexBusDVSEC scans all PCIe DVSEC (0x0023) extended capabilities on dev and returns the
+// config-space offset of the CXL Flex Bus Port DVSEC (Vendor ID 0x1e98, DVSEC ID 0x0007, length
+// >= 0x10), or 0 if absent.
+func findCXLFlexBusDVSEC(dev pci.Dev) (int32, error) {
+	var found int32
+	err := walkPCIeExtCaps(dev, func(addr int32, capID uint16) (bool, error) {
+		// Step 1: Skip non-DVSEC capabilities and verify the 10-byte DVSEC header fits in 4 KiB
+		// extended config space.
+		if capID != pci.ExtCapIDDVSEC {
+			return false, nil
+		}
+		if addr+pci.DVSECHeader2+2 > pci.ExtConfigSpaceSize {
+			return false, fmt.Errorf("DVSEC at 0x%x on device %s exceeds extended config space", addr, devBDF(dev))
+		}
+
+		// Step 2: Read DVSEC Header 1 (+0x04), fail closed on 0xFFFFFFFF (ErrLinkDown), filter by
+		// CXL Vendor ID (0x1e98), and check dvsecLen >= pci.DVSECMinHeaderLen.
+		hdr1 := pciReadLong(dev, addr+pci.DVSECHeader1)
+		if hdr1 == 0xFFFFFFFF {
+			return false, &TrainError{
+				Code:    ErrLinkDown,
+				Message: fmt.Sprintf("DVSEC header 1 at 0x%x on device %s read 0xFFFFFFFF", addr+pci.DVSECHeader1, devBDF(dev)),
+			}
+		}
+		if uint16(hdr1&0xFFFF) != cxlDVSECVendorID {
+			return false, nil
+		}
+		dvsecLen := uint16((hdr1 >> 20) & 0xFFF)
+		if dvsecLen < pci.DVSECMinHeaderLen {
+			return false, fmt.Errorf("CXL DVSEC at 0x%x on device %s has truncated length 0x%x (need >= 0x%x)",
+				addr, devBDF(dev), dvsecLen, pci.DVSECMinHeaderLen)
+		}
+
+		// Step 3: Read DVSEC Header 2 (+0x08), fail closed on 0xFFFF (ErrLinkDown), and match CXL
+		// Flex Bus Port DVSEC ID (0x0007).
+		dvsecID := pciReadWord(dev, addr+pci.DVSECHeader2)
+		if isUnreachableWord(dvsecID) {
+			return false, &TrainError{
+				Code:    ErrLinkDown,
+				Message: fmt.Sprintf("DVSEC header 2 at 0x%x on device %s read 0x%04x", addr+pci.DVSECHeader2, devBDF(dev), dvsecID),
+			}
+		}
+		if dvsecID != cxlFlexBusPortDVSECID {
+			return false, nil
+		}
+
+		// Step 4: Verify Flex Bus Port DVSEC length (>= 0x10) and extended config-space bounds
+		// cover FBSta (+0x0e).
+		if dvsecLen < cxlFlexBusMinLen {
+			return false, fmt.Errorf("CXL Flex Bus Port DVSEC at 0x%x on device %s has truncated length 0x%x (need >= 0x%x)",
+				addr, devBDF(dev), dvsecLen, cxlFlexBusMinLen)
+		}
+		if addr+int32(cxlFlexBusMinLen) > pci.ExtConfigSpaceSize {
+			return false, fmt.Errorf("CXL Flex Bus Port DVSEC at 0x%x on device %s exceeds extended config space", addr, devBDF(dev))
+		}
+		found = addr
+		return true, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return found, nil
 }
 
 // getSriovCapOffset scans the PCIe extended capability linked list for the SR-IOV Extended Capability.
@@ -980,6 +1082,88 @@ func speedStepTimeout(cfg *pb.LinkTrain) time.Duration {
 		return defaultSpeedStepEQTimeout
 	}
 	return defaultSpeedStepTimeout
+}
+
+func portBDF(dev pci.Dev, fallback string) string {
+	if dev.Valid() {
+		return dev.BDFString()
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "none"
+}
+
+// speedStepBelowCXLMin returns the first step in steps below Gen 3 (8.0 GT/s), or (0, false) if
+// none is below Gen 3 (including when steps is empty).
+func speedStepBelowCXLMin(steps []int32) (int32, bool) {
+	for _, step := range steps {
+		if step < cxlMinSpeedStep {
+			return step, true
+		}
+	}
+	return 0, false
+}
+
+// checkPortActiveCXL inspects dev's CXL Flex Bus Port DVSEC (0x1e98:0x0007) and reports whether
+// CXL.cache, CXL.io, or CXL.mem is enabled (FBSta[2:0] != 0).
+func checkPortActiveCXL(dev pci.Dev, role, bdf string) (bool, uint16, error) {
+	dvsecOff, err := findCXLFlexBusDVSEC(dev)
+	if err != nil {
+		return false, 0, fmt.Errorf("%s %s CXL Flex Bus Port DVSEC scan failed: %w", role, bdf, err)
+	}
+	if dvsecOff == 0 {
+		return false, 0, nil
+	}
+	fbSta := pciReadWord(dev, dvsecOff+cxlFlexBusStatusOffset)
+	if isUnreachableWord(fbSta) {
+		return false, fbSta, &TrainError{
+			Code:    ErrLinkDown,
+			Message: fmt.Sprintf("%s %s CXL Flex Bus Port Status at 0x%x read 0x%04x", role, bdf, dvsecOff+cxlFlexBusStatusOffset, fbSta),
+		}
+	}
+	return fbSta&cxlFlexBusActiveMask != 0, fbSta, nil
+}
+
+// validateCXLSpeedSteps rejects M_SPEED_STEP steps below Gen 3 on active CXL links (DSP or USP).
+// It inspects the local DSP first, then waits for DSP L0 before crossing the link to scan USP
+// extended config space.
+func (lt *Linktest) validateCXLSpeedSteps(steps []int32) error {
+	badStep, needsCheck := speedStepBelowCXLMin(steps)
+	if !needsCheck {
+		return nil
+	}
+	stepDesc := fmt.Sprintf("step %d (Gen %d < Gen 3)", badStep, badStep)
+	checkPort := func(dev pci.Dev, role, bdf string) error {
+		active, fbSta, err := checkPortActiveCXL(dev, role, bdf)
+		if err != nil {
+			return err
+		}
+		if active {
+			return &TrainError{
+				Code: ErrInvalidSpeedStep,
+				Message: fmt.Sprintf("%s %s is an active CXL port (FBSta=0x%04x); M_SPEED_STEP %s is unsupported below Gen 3 (8.0 GT/s)",
+					role, bdf, fbSta, stepDesc),
+			}
+		}
+		return nil
+	}
+	if err := checkPort(lt.Dsp, "DSP", portBDF(lt.Dsp, lt.Cfg.GetDspBdf())); err != nil {
+		return err
+	}
+	if _, err := lt.waitDspL0(); err != nil {
+		return err
+	}
+	return checkPort(lt.Usp, "USP", portBDF(lt.Usp, lt.Cfg.GetUspBdf()))
+}
+
+func validateLinksCXLSpeedSteps(links []*Linktest, steps []int32) error {
+	for _, lt := range links {
+		if err := lt.validateCXLSpeedSteps(steps); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ctoSpec maps a proto CompletionTimeout enum to its DevCtl2[3:0] encoding and
@@ -1948,6 +2132,11 @@ func RunContext(ctx context.Context, cfg *pb.LinkTrain) (pass bool, _ error) {
 
 	if hasCTO {
 		if err := validateLinksCTO(Lts, cto); err != nil {
+			return false, err
+		}
+	}
+	if cfg.GetMethod() == pb.LinkTrain_M_SPEED_STEP {
+		if err := validateLinksCXLSpeedSteps(Lts, cfg.GetSpeedStep().GetSpeeds()); err != nil {
 			return false, err
 		}
 	}
