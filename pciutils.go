@@ -29,27 +29,40 @@ import (
 	"C"
 )
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 
 	log "github.com/golang/glog"
 )
 
 // PCIe Base Specification Rev. 6.4 configuration space constants.
 const (
-	regStatus     = 0x06  // Status register (Sec. 7.5.1.1.4).
-	statusCapList = 0x10  // Status Capabilities List bit (Sec. 7.5.1.1.4).
-	extCapStart   = 0x100 // First PCIe Extended Capability offset (Sec. 7.6).
-	cfgSpaceSize  = 4096  // PCIe extended config space size (Sec. 7.6).
+	regStatus        = 0x06  // Status register (Sec. 7.5.1.1.4).
+	statusCapList    = 0x10  // Status Capabilities List bit (Sec. 7.5.1.1.4).
+	regHeaderType    = 0x0e  // Header Type register (Sec. 7.5.1.1.9).
+	headerLayoutMask = 0x7f  // Header Layout bits 6:0 (Sec. 7.5.1.1.9).
+	extCapStart      = 0x100 // First PCIe Extended Capability offset (Sec. 7.6).
+	cfgSpaceSize     = 4096  // PCIe extended config space size (Sec. 7.6).
 )
 
 // Dev exports the pciutils' device struct.
 type Dev struct {
 	cptr *C.struct_pci_dev
+}
+
+type pciDevice struct {
+	info        PCIDevInfo
+	configPath  string
+	mu          sync.Mutex // Lock order: d.mu -> openMu.
+	fd          int        // Initialized to -1 by newPCIDevice; zero value aliases stdin.
+	rw, tracked bool
 }
 
 // PCIDevInfo struct is used to export C.struct_pci_dev members.
@@ -88,6 +101,10 @@ var Access *C.struct_pci_access
 
 // Only one goroutine can call pciutils at a time, because it's not thread-safe.
 var m sync.Mutex
+
+// Lock order: d.mu -> openMu.
+var openMu sync.Mutex
+var openDevs []*pciDevice
 
 var sysfsDevicesDir = "/sys/bus/pci/devices"
 
@@ -170,11 +187,23 @@ func Cleanup() {
 	C.pci_cleanup(Access) // Closes everything at the end.
 }
 
+func closeOpenDevices() {
+	openMu.Lock()
+	devs := openDevs
+	openDevs = nil
+	openMu.Unlock()
+	for _, d := range devs {
+		d.mu.Lock()
+		d.closeFDLocked()
+		d.tracked = false
+		d.mu.Unlock()
+	}
+}
+
 // ScanDevices gets a list of PCI devices.
 func ScanDevices() Dev {
 	m.Lock()
 	defer m.Unlock()
-	const HeaderLayoutMask = 0x7f
 	C.pci_scan_bus(Access) // We want to get the list of devices.
 	devs := Access.devices
 	for dev := devs; dev != nil; dev = dev.next {
@@ -186,9 +215,156 @@ func ScanDevices() Dev {
 				C.PCI_FILL_DT_NODE|
 				C.PCI_FILL_RESCAN)
 		// The Header Type is not always filled. So, manually fills it.
-		dev.hdrtype = C.int(C.pci_read_byte(dev, C.int(C.PCI_HEADER_TYPE)) & HeaderLayoutMask)
+		dev.hdrtype = C.int(C.pci_read_byte(dev, C.int(C.PCI_HEADER_TYPE)) & headerLayoutMask)
 	}
 	return Dev{cptr: devs}
+}
+
+func retryEINTR(fn func() (int, error)) (int, error) {
+	for {
+		if v, err := fn(); !errors.Is(err, syscall.EINTR) {
+			return v, err
+		}
+	}
+}
+
+func preadOnce(fd int, buf []byte, offset int64) (int, error) {
+	return retryEINTR(func() (int, error) { return syscall.Pread(fd, buf, offset) })
+}
+
+func pwriteOnce(fd int, buf []byte, offset int64) (int, error) {
+	return retryEINTR(func() (int, error) { return syscall.Pwrite(fd, buf, offset) })
+}
+
+// closeFDLocked closes d's cached config fd if open, leaving d.tracked untouched.
+// Caller must hold d.mu.
+func (d *pciDevice) closeFDLocked() {
+	if d.fd >= 0 {
+		_ = syscall.Close(d.fd)
+		d.fd = -1
+	}
+	d.rw = false
+}
+
+func ioConfig(d *pciDevice, addr int32, buf []byte, write bool) bool {
+	// Validate device, 1/2/4-byte width (before int32 narrowing), config-space bounds, and natural alignment.
+	size := len(buf)
+	if d == nil || (size != 1 && size != 2 && size != 4) || addr < 0 || addr > cfgSpaceSize-int32(size) || addr&(int32(size)-1) != 0 {
+		bdf := "invalid"
+		if d != nil {
+			bdf = d.info.BDFStr()
+		}
+		log.Errorf("BDF[%s]: Invalid config access of %d bytes at %#x", bdf, size, addr)
+		return false
+	}
+	// Select the read or write helper and serialize fd lifecycle with I/O under d.mu.
+	op, doIO := "read", preadOnce
+	if write {
+		op, doIO = "write", pwriteOnce
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Lazily open config (or upgrade O_RDONLY to O_RDWR for writes) and track d once in openDevs.
+	if d.fd < 0 || (write && !d.rw) {
+		flags := syscall.O_RDONLY | syscall.O_CLOEXEC
+		if write {
+			flags = syscall.O_RDWR | syscall.O_CLOEXEC
+		}
+		fd, err := retryEINTR(func() (int, error) { return syscall.Open(d.configPath, flags, 0) })
+		if err != nil {
+			log.Errorf("BDF[%s]: Failed opening %s for %s: %v", d.info.BDFStr(), d.configPath, op, err)
+			return false
+		}
+		// Open succeeded; close the prior fd if one was cached, then install the new fd and mode.
+		if d.fd >= 0 {
+			_ = syscall.Close(d.fd)
+		}
+		d.fd, d.rw = fd, write
+		if !d.tracked {
+			openMu.Lock()
+			openDevs = append(openDevs, d)
+			openMu.Unlock()
+			d.tracked = true
+		}
+	}
+	// Execute the positioned transfer; close the cached fd on ENODEV and leave d.tracked intact.
+	n, err := doIO(d.fd, buf, int64(addr))
+	if err != nil {
+		if errors.Is(err, syscall.ENODEV) {
+			d.closeFDLocked()
+		}
+		log.Errorf("BDF[%s]: Config %s of %d bytes at %#x failed (n=%d): %v", d.info.BDFStr(), op, size, addr, n, err)
+		return false
+	}
+	// Reject short transfers; only log short writes, leaving short reads silent to match libpci sysfs.c.
+	if n != size {
+		if write {
+			log.Errorf("BDF[%s]: Short config write of %d bytes at %#x (n=%d)", d.info.BDFStr(), size, addr, n)
+		}
+		return false
+	}
+	return true
+}
+
+func readConfig(d *pciDevice, addr int32, buf []byte) bool { return ioConfig(d, addr, buf, false) }
+func writeConfig(d *pciDevice, addr int32, buf []byte)     { ioConfig(d, addr, buf, true) }
+
+func readHexUint16(filePath string) uint16 {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		log.Warningf("Failed reading %s: %v", filePath, err)
+		return 0xffff
+	}
+	s := strings.TrimSpace(string(data))
+	if after, ok := strings.CutPrefix(s, "0x"); ok {
+		s = after
+	} else {
+		s = strings.TrimPrefix(s, "0X")
+	}
+	v, err := strconv.ParseUint(s, 16, 16)
+	if err != nil {
+		log.Warningf("Failed parsing hex uint16 from %s: %v", filePath, err)
+		return 0xffff
+	}
+	return uint16(v)
+}
+
+func readByteOnce(cfgPath string, offset int64) uint8 {
+	fd, err := retryEINTR(func() (int, error) { return syscall.Open(cfgPath, syscall.O_RDONLY|syscall.O_CLOEXEC, 0) })
+	if err != nil {
+		log.Warningf("Failed opening %s: %v", cfgPath, err)
+		return 0xff
+	}
+	defer syscall.Close(fd)
+	var buf [1]byte
+	n, err := preadOnce(fd, buf[:], offset)
+	if err != nil {
+		log.Warningf("Failed reading %s at %#x: %v", cfgPath, offset, err)
+		return 0xff
+	}
+	if n != 1 {
+		log.Warningf("Short read of %s at %#x (n=%d)", cfgPath, offset, n)
+		return 0xff
+	}
+	return buf[0]
+}
+
+func newPCIDevice(baseDir, bdf string, domain, bus, dev, fn int) *pciDevice {
+	devDir := path.Join(baseDir, bdf)
+	cfgPath := path.Join(devDir, "config")
+	return &pciDevice{
+		info: PCIDevInfo{
+			VendorID: readHexUint16(path.Join(devDir, "vendor")),
+			DeviceID: readHexUint16(path.Join(devDir, "device")),
+			Domain:   int32(domain),
+			Bus:      uint8(bus),
+			Dev:      uint8(dev),
+			Func:     uint8(fn),
+			HdrType:  int32(readByteOnce(cfgPath, regHeaderType) & headerLayoutMask),
+		},
+		configPath: cfgPath,
+		fd:         -1,
+	}
 }
 
 // bdfRE matches a PCI device name in the sysfs format, e.g. "0000:15:01.0".

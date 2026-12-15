@@ -16,11 +16,36 @@ package pciutils
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+
+	"flag"
 )
+
+func makeFakeDev(t *testing.T, root, bdf, vendor, device string, cfg []byte) *pciDevice {
+	t.Helper()
+	dir := filepath.Join(root, bdf)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	for name, data := range map[string][]byte{"vendor": []byte(vendor), "device": []byte(device), "config": cfg} {
+		if len(data) > 0 {
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+				t.Fatalf("WriteFile(%s) failed: %v", name, err)
+			}
+		}
+	}
+	domain, bus, dev, fn, err := ParseBDF(bdf)
+	if err != nil {
+		t.Fatalf("ParseBDF(%q) failed: %v", bdf, err)
+	}
+	return newPCIDevice(root, bdf, domain, bus, dev, fn)
+}
 
 func TestParseBDF(t *testing.T) {
 	testCases := []struct {
@@ -458,5 +483,288 @@ func TestFindCapability(t *testing.T) {
 				t.Errorf("FindCapability(0x%x, %d) = %#x, want %#x", tc.capID, tc.capType, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestConfigReadWrite(t *testing.T) {
+	defer closeOpenDevices()
+	root := t.TempDir()
+	dev := makeFakeDev(t, root, "0000:15:00.0", "0x1ae0\n", "0x0075\n", make([]byte, cfgSpaceSize))
+	var w2, r2 [2]byte
+	var w4, r4 [4]byte
+	var r1 [1]byte
+	writeConfig(dev, 0x01, []byte{0xab})
+	binary.LittleEndian.PutUint16(w2[:], 0x1234)
+	writeConfig(dev, 0x02, w2[:])
+	binary.LittleEndian.PutUint32(w4[:], 0xdeadbeef)
+	writeConfig(dev, 0xffc, w4[:])
+	if !readConfig(dev, 0x01, r1[:]) || r1[0] != 0xab ||
+		!readConfig(dev, 0x02, r2[:]) || binary.LittleEndian.Uint16(r2[:]) != 0x1234 ||
+		!readConfig(dev, 0xffc, r4[:]) || binary.LittleEndian.Uint32(r4[:]) != 0xdeadbeef {
+		t.Errorf("RW mismatch: byte=%#x word=%#x long=%#x", r1[0], binary.LittleEndian.Uint16(r2[:]), binary.LittleEndian.Uint32(r4[:]))
+	}
+	shortDev := makeFakeDev(t, root, "0000:15:01.0", "0x1ae0\n", "0x0075\n", make([]byte, 256))
+	partialDev := makeFakeDev(t, root, "0000:15:03.0", "0x1ae0\n", "0x0075\n", make([]byte, 258))
+	missingDev := makeFakeDev(t, root, "0000:15:04.0", "0x1ae0\n", "0x0075\n", nil)
+	for _, tc := range []struct {
+		name string
+		d    *pciDevice
+		addr int32
+		size int
+		want bool
+	}{
+		{"nil dev", nil, 0, 1, false},
+		{"unaligned word", dev, 0x01, 2, false},
+		{"unaligned long", dev, 0x02, 4, false},
+		{"negative addr", dev, -1, 1, false},
+		{"OOB cfgSpaceSize", dev, cfgSpaceSize, 4, false},
+		{"max 0xfff 1B", dev, 0xfff, 1, true},
+		{"max 0xffe 2B", dev, 0xffe, 2, true},
+		{"EOF at 0x100 on 256B", shortDev, extCapStart, 4, false},
+		{"partial 4B at 0x100 on 258B", partialDev, extCapStart, 4, false},
+		{"missing config ENOENT", missingDev, 0, 1, false},
+	} {
+		if got := readConfig(tc.d, tc.addr, make([]byte, tc.size)); got != tc.want {
+			t.Errorf("%s: readConfig = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	roCfg := make([]byte, 256)
+	binary.LittleEndian.PutUint16(roCfg[0x00:], 0x8086)
+	roDev := makeFakeDev(t, root, "0000:15:02.0", "0x8086\n", "0x352a\n", roCfg)
+	if err := os.Chmod(roDev.configPath, 0o444); err != nil {
+		t.Fatalf("Chmod(0444): %v", err)
+	}
+	if !readConfig(roDev, 0x00, r2[:]) || binary.LittleEndian.Uint16(r2[:]) != 0x8086 {
+		t.Fatalf("initial readConfig != 0x8086")
+	}
+	t.Run("failed write upgrade preserves RDONLY fd", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0444 file mode")
+		}
+		fdBefore := roDev.fd
+		writeConfig(roDev, 0x00, w2[:])
+		if roDev.fd != fdBefore || roDev.rw || !readConfig(roDev, 0x00, r2[:]) || binary.LittleEndian.Uint16(r2[:]) != 0x8086 {
+			t.Errorf("failed write upgrade corrupted RDONLY fd: fd=%d (was %d) rw=%v", roDev.fd, fdBefore, roDev.rw)
+		}
+	})
+}
+
+func TestIOConfigWidthsPromotionAndCloseFD(t *testing.T) {
+	closeOpenDevices()
+	defer closeOpenDevices()
+	root := t.TempDir()
+	dev := makeFakeDev(t, root, "0000:15:05.0", "0x1ae0\n", "0x0075\n", make([]byte, cfgSpaceSize))
+	for _, tc := range []struct {
+		name string
+		addr int32
+		size int
+	}{
+		{"len=0 at 0", 0, 0},
+		{"len=3 at 1", 1, 3},
+		{"len=8 at 0", 0, 8},
+		{"negative addr", -1, 1},
+		{"OOB cfgSpaceSize", cfgSpaceSize, 4},
+	} {
+		for _, write := range []bool{false, true} {
+			if ioConfig(dev, tc.addr, make([]byte, tc.size), write) || dev.fd != -1 {
+				t.Errorf("%s (write=%v): unexpectedly succeeded or opened fd=%d", tc.name, write, dev.fd)
+			}
+		}
+	}
+	logged := captureLog(t)
+	if ioConfig(dev, -1, []byte{0}, false) || ioConfig(nil, 0, []byte{0}, false) {
+		t.Fatal("invalid ioConfig unexpectedly succeeded")
+	}
+	if got := logged(); !strings.Contains(got, "BDF[0000:15:05.0]: Invalid config access") || !strings.Contains(got, "BDF[invalid]: Invalid config access") {
+		t.Errorf("invalid ioConfig logs = %q, want device BDF and invalid BDF", got)
+	}
+	var buf [2]byte
+	if !readConfig(dev, 0, buf[:]) || dev.rw || dev.fd < 0 {
+		t.Fatalf("initial readConfig failed: fd=%d rw=%v", dev.fd, dev.rw)
+	}
+	oldFD, openBefore := dev.fd, len(openDevs)
+	if !readConfig(dev, 0, buf[:]) || dev.fd != oldFD || dev.rw {
+		t.Errorf("repeated readConfig altered fd: fd=%d (was %d) rw=%v", dev.fd, oldFD, dev.rw)
+	}
+	if !ioConfig(dev, 0, []byte{0x34, 0x12}, true) {
+		t.Fatal("O_RDONLY -> O_RDWR promotion failed")
+	}
+	var tmp [1]byte
+	if _, err := syscall.Pread(oldFD, tmp[:], 0); !dev.rw || dev.fd == oldFD || !errors.Is(err, syscall.EBADF) || len(openDevs) != openBefore {
+		t.Errorf("promotion state: fd=%d (old=%d) rw=%v preadErr=%v openDevs=%d (was %d)", dev.fd, oldFD, dev.rw, err, len(openDevs), openBefore)
+	}
+	curFD := dev.fd
+	if !readConfig(dev, 0, buf[:]) || dev.fd != curFD || !dev.rw {
+		t.Errorf("post-promotion readConfig altered fd: fd=%d (was %d) rw=%v", dev.fd, curFD, dev.rw)
+	}
+	if !ioConfig(dev, 2, []byte{0x78, 0x56}, true) || dev.fd != curFD || !dev.rw {
+		t.Errorf("repeated write altered fd: fd=%d (was %d) rw=%v", dev.fd, curFD, dev.rw)
+	}
+	dev.mu.Lock()
+	dev.closeFDLocked()
+	dev.mu.Unlock()
+	if _, err := syscall.Pread(curFD, tmp[:], 0); dev.fd != -1 || dev.rw || !dev.tracked || !errors.Is(err, syscall.EBADF) {
+		t.Errorf("closeFDLocked() left fd=%d rw=%v tracked=%v preadErr=%v", dev.fd, dev.rw, dev.tracked, err)
+	}
+	dev.mu.Lock()
+	dev.closeFDLocked()
+	dev.mu.Unlock()
+	if dev.fd != -1 || dev.rw || !dev.tracked {
+		t.Errorf("closeFDLocked() on closed dev altered state: fd=%d rw=%v tracked=%v", dev.fd, dev.rw, dev.tracked)
+	}
+	rawFD, err := syscall.Open(dev.configPath, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	untracked := &pciDevice{fd: rawFD, rw: true}
+	untracked.mu.Lock()
+	untracked.closeFDLocked()
+	untracked.mu.Unlock()
+	if _, err := syscall.Pread(rawFD, tmp[:], 0); untracked.fd != -1 || untracked.rw || untracked.tracked || !errors.Is(err, syscall.EBADF) {
+		t.Errorf("untracked closeFDLocked() left fd=%d rw=%v tracked=%v preadErr=%v", untracked.fd, untracked.rw, untracked.tracked, err)
+	}
+	shortPath := filepath.Join(root, "short")
+	if err := os.WriteFile(shortPath, make([]byte, 2), 0o644); err != nil {
+		t.Fatalf("WriteFile(short): %v", err)
+	}
+	shortLogs := captureLog(t)
+	if readConfig(&pciDevice{configPath: shortPath, fd: -1}, 0, make([]byte, 4)) || shortLogs() != "" {
+		t.Errorf("short readConfig should fail quietly, got logs = %q", shortLogs())
+	}
+}
+
+// captureLog enables logtostderr and redirects os.Stderr to a temporary file
+// until t finishes. Callers must not run in parallel.
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	fl := flag.Lookup("logtostderr")
+	if fl == nil {
+		t.Fatal("flag logtostderr not registered")
+	}
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatalf("os.CreateTemp() failed: %v", err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	origStderr := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() { os.Stderr = origStderr })
+	orig := fl.Value.String()
+	if err := flag.Set("logtostderr", "true"); err != nil {
+		t.Fatalf("flag.Set(logtostderr) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = flag.Set("logtostderr", orig) })
+	return func() string {
+		data, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q) failed: %v", f.Name(), err)
+		}
+		return string(data)
+	}
+}
+
+func TestSysfsHelpers(t *testing.T) {
+	root := t.TempDir()
+	cfg := make([]byte, 256)
+	cfg[regHeaderType] = 0x81
+	d1 := makeFakeDev(t, root, "0000:15:00.0", "0x1ae0\n", "0X1aB2\n", cfg)
+	if d1.info.DeviceID != 0x1ab2 || d1.info.HdrType != 0x01 {
+		t.Errorf("d1 info = %+v, want DeviceID=0x1ab2 HdrType=0x01", d1.info)
+	}
+	dMissing := makeFakeDev(t, root, "0000:15:01.0", "", "", nil)
+	dShort := makeFakeDev(t, root, "0000:15:02.0", "", "", make([]byte, 4))
+	if dMissing.info.HdrType != 0x7f || dShort.info.HdrType != 0x7f {
+		t.Errorf("HdrType missing=%#x short=%#x, want 0x7f", dMissing.info.HdrType, dShort.info.HdrType)
+	}
+	missing := filepath.Join(root, "missing")
+	hexLogs := captureLog(t)
+	if got := readHexUint16(missing); got != 0xffff {
+		t.Errorf("readHexUint16(missing) = %#x, want 0xffff", got)
+	}
+	if got := hexLogs(); !strings.Contains(got, "Failed reading "+missing) {
+		t.Errorf("readHexUint16(missing) logs = %q, want %q", got, "Failed reading "+missing)
+	}
+	byteLogs := captureLog(t)
+	if got := readByteOnce(missing, regHeaderType); got != 0xff {
+		t.Errorf("readByteOnce(missing) = %#x, want 0xff", got)
+	}
+	if got := byteLogs(); !strings.Contains(got, "Failed opening "+missing) {
+		t.Errorf("readByteOnce(missing) logs = %q, want %q", got, "Failed opening "+missing)
+	}
+	for _, tc := range []struct {
+		name, content string
+		want          uint16
+	}{
+		{"empty", "", 0xffff},
+		{"malformed", "0xzzzz\n", 0xffff},
+		{"overflow", "0x10000\n", 0xffff},
+		{"bare 0X", "0X\n", 0xffff},
+		{"double prefix", "0x0X1234\n", 0xffff},
+		{"upper 0X", "0X1aB2\n", 0x1ab2},
+	} {
+		p := filepath.Join(root, tc.name)
+		if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", tc.name, err)
+		}
+		if got := readHexUint16(p); got != tc.want {
+			t.Errorf("readHexUint16(%s=%q) = %#x, want %#x", tc.name, tc.content, got, tc.want)
+		}
+	}
+	tries := 0
+	if v, err := retryEINTR(func() (int, error) {
+		tries++
+		if tries < 3 {
+			return -1, syscall.EINTR
+		}
+		return 7, nil
+	}); err != nil || v != 7 || tries != 3 {
+		t.Errorf("retryEINTR(EINTR->OK) = (%d, %v, tries=%d), want (7, nil, 3)", v, err, tries)
+	}
+	tries = 0
+	if _, err := retryEINTR(func() (int, error) {
+		tries++
+		return -1, syscall.EIO
+	}); !errors.Is(err, syscall.EIO) || tries != 1 {
+		t.Errorf("retryEINTR(EIO) = (%v, tries=%d), want (EIO, 1)", err, tries)
+	}
+}
+
+func TestConcurrentIOAndCleanup(t *testing.T) {
+	defer closeOpenDevices()
+	dev := makeFakeDev(t, t.TempDir(), "0000:15:00.0", "0x1ae0\n", "0x0075\n", make([]byte, cfgSpaceSize))
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			var rbuf, wbuf [2]byte
+			for j := range 25 {
+				if !readConfig(dev, 0x00, rbuf[:]) {
+					t.Errorf("readConfig failed at iter %d", j)
+				}
+				binary.LittleEndian.PutUint16(wbuf[:], uint16(j))
+				if !ioConfig(dev, 0x04, wbuf[:], true) {
+					t.Errorf("ioConfig write failed at iter %d", j)
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 10 {
+			closeOpenDevices()
+		}
+	})
+	wg.Wait()
+	closeOpenDevices()
+	openMu.Lock()
+	openCount := len(openDevs)
+	openMu.Unlock()
+	if dev.fd != -1 || dev.rw || dev.tracked || openCount != 0 {
+		t.Errorf("post-closeOpenDevices state: fd=%d rw=%v tracked=%v openDevs=%d", dev.fd, dev.rw, dev.tracked, openCount)
+	}
+	if info := dev.info; info.VendorID != 0x1ae0 || info.BDFStr() != "0000:15:00.0" {
+		t.Errorf("post-closeOpenDevices info = %+v, BDF = %s", info, info.BDFStr())
+	}
+	var rb [2]byte
+	if !readConfig(dev, 0x00, rb[:]) || dev.fd < 0 || !dev.tracked {
+		t.Errorf("post-cleanup reopen failed: fd=%d tracked=%v", dev.fd, dev.tracked)
 	}
 }
