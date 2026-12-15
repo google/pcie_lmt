@@ -132,9 +132,10 @@ func outputArtifact(artiOut *ocppb.OutputArtifact) {
 
 // A Linktest has everything needed to test a link.
 type Linktest struct {
-	Usp, Dsp         pci.Dev
-	uspPCIeCapOffset int32
-	dspPCIeCapOffset int32
+	Usp, Dsp            pci.Dev
+	uspPCIeCapOffset    int32
+	dspPCIeCapOffset    int32
+	dspSecPCIeCapOffset int32 // Lazily cached Secondary PCIe Extended Cap offset (>= 0x100).
 
 	// Wait time related settings.
 	reenableWaitAfterDisable time.Duration
@@ -181,14 +182,13 @@ func (lt *Linktest) retrainWithEQ() error {
 func (lt *Linktest) retrainLink(withEQ bool) error {
 	dsp := lt.Dsp
 
-	var secOffset int32
-	if withEQ {
-		var err error
-		secOffset, err = pciFindCapability(dsp, pci.ExtCapIDSecPCIE, pci.CapTypeExtended)
+	if withEQ && lt.dspSecPCIeCapOffset == 0 {
+		off, err := pciFindCapability(dsp, pci.ExtCapIDSecPCIE, pci.CapTypeExtended)
 		if err != nil {
 			log.Errorf("BDF:[%s]: failed to find Secondary PCIe Extended Cap: %v", dsp.BDFString(), err)
 			return &TrainError{Code: ErrSecPCIeExtCapNotFound, Message: err.Error()}
 		}
+		lt.dspSecPCIeCapOffset = off
 	}
 
 	if err := lt.pollNotTraining(); err != nil {
@@ -204,7 +204,7 @@ func (lt *Linktest) retrainLink(withEQ bool) error {
 	defer cleanup()
 
 	if withEQ {
-		lnkctl3Addr := secOffset + pci.SecLnkCtl3
+		lnkctl3Addr := lt.dspSecPCIeCapOffset + pci.SecLnkCtl3
 		lnkctl3Val := pciReadWord(dsp, lnkctl3Addr)
 		pciWriteWord(dsp, lnkctl3Addr, lnkctl3Val|pci.SecLnkCtl3PerformEQ)
 		log.V(2).Infof("BDF:[%s]: Set Perform Equalization bit (addr 0x%x, val 0x%x)",

@@ -15,8 +15,10 @@
 package pciutils
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -176,6 +178,284 @@ func TestExpLnkCap2Speed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ExpLnkCap2Speed(tc.lnkcap2); got != tc.want {
 				t.Errorf("ExpLnkCap2Speed(0x%08x) = 0x%x, want 0x%x", tc.lnkcap2, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFindCapability(t *testing.T) {
+	newCfg := func(size int, status uint16) []byte {
+		cfg := make([]byte, size)
+		binary.LittleEndian.PutUint16(cfg[regStatus:], status)
+		return cfg
+	}
+	putCap := func(cfg []byte, off int, id, next uint8) {
+		cfg[off], cfg[off+1] = id, next
+	}
+	putExtCap := func(cfg []byte, off int, id uint16, ver uint8, next uint16) {
+		hdr := uint32(id) | uint32(ver&0xf)<<16 | uint32(next&0xfff)<<20
+		binary.LittleEndian.PutUint32(cfg[off:], hdr)
+	}
+	newExtCfg := func(size int) []byte {
+		cfg := newCfg(size, statusCapList)
+		cfg[RegCapPtr] = 0x40
+		putCap(cfg, 0x40, CapIDExp, 0)
+		return cfg
+	}
+
+	if _, err := FindCapability(Dev{}, CapIDExp, CapTypeNormal); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Errorf("FindCapability(Dev{}) error = %v, want error containing %q", err, "invalid")
+	}
+
+	testCases := []struct {
+		name    string
+		build   func() []byte
+		capID   uint16
+		capType uint32
+		want    int32
+		wantErr bool
+	}{
+		{name: "unknown capType 0", build: func() []byte { return newExtCfg(cfgSpaceSize) }, capID: CapIDExp, capType: 0, wantErr: true},
+		{name: "unknown capType 3", build: func() []byte { return newExtCfg(cfgSpaceSize) }, capID: CapIDExp, capType: 3, wantErr: true},
+		{
+			name: "status 0xffff",
+			build: func() []byte {
+				cfg := newCfg(256, 0xffff)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "missing statusCapList",
+			build: func() []byte {
+				cfg := newCfg(256, 0)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal found",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0x01, 0x60)
+				putCap(cfg, 0x60, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, want: 0x60,
+		},
+		{
+			name: "normal duplicate returns first",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0x05, 0x70)
+				putCap(cfg, 0x70, 0x05, 0)
+				return cfg
+			},
+			capID: 0x05, capType: CapTypeNormal, want: 0x40,
+		},
+		{name: "normal absent", build: func() []byte { return newExtCfg(256) }, capID: 0x05, capType: CapTypeNormal, wantErr: true},
+		{name: "normal capID > 0xff", build: func() []byte { return newExtCfg(256) }, capID: 0x0100 | CapIDExp, capType: CapTypeNormal, wantErr: true},
+		{
+			name: "normal RegCapPtr < 0x40",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x3c
+				putCap(cfg, 0x3c, CapIDExp, 0x40)
+				putCap(cfg, 0x40, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal next < 0x40",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0x01, 0x20)
+				putCap(cfg, 0x20, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal RegCapPtr 0xff rejected before masking",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0xff
+				putCap(cfg, 0xfc, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal next 0xff rejected before masking",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0x01, 0xff)
+				putCap(cfg, 0xfc, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal unaligned pointers masked to dword",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x43
+				putCap(cfg, 0x40, 0x01, 0x63)
+				putCap(cfg, 0x60, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, want: 0x60,
+		},
+		{
+			name: "normal id 0xff stops walk",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0xff, 0x50)
+				putCap(cfg, 0x50, CapIDExp, 0)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal truncated 64B config reads 0xff, not cap 0",
+			build: func() []byte {
+				cfg := newCfg(64, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				return cfg
+			},
+			capID: 0, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal cycle terminates",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0x01, 0x50)
+				putCap(cfg, 0x50, 0x02, 0x40)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "normal 48-slot full traversal matches last and stops on cycle",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				for off := 0x40; off < 0xfc; off += 4 {
+					putCap(cfg, off, 0x01, uint8(off+4))
+				}
+				putCap(cfg, 0xfc, CapIDExp, 0x40)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, want: 0xfc,
+		},
+		{
+			name: "normal 48-slot full traversal absent cycle",
+			build: func() []byte {
+				cfg := newCfg(256, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				for off := 0x40; off < 0xfc; off += 4 {
+					putCap(cfg, off, 0x01, uint8(off+4))
+				}
+				putCap(cfg, 0xfc, 0x01, 0x40)
+				return cfg
+			},
+			capID: CapIDExp, capType: CapTypeNormal, wantErr: true,
+		},
+		{
+			name: "extended gated off without CapIDExp",
+			build: func() []byte {
+				cfg := newCfg(cfgSpaceSize, statusCapList)
+				cfg[RegCapPtr] = 0x40
+				putCap(cfg, 0x40, 0x01, 0)
+				putExtCap(cfg, 0x100, ExtCapIDSecPCIE, 1, 0)
+				return cfg
+			},
+			capID: ExtCapIDSecPCIE, capType: CapTypeExtended, wantErr: true,
+		},
+		{name: "extended hdr 0", build: func() []byte { return newExtCfg(cfgSpaceSize) }, capID: 0, capType: CapTypeExtended, wantErr: true},
+		{
+			name: "extended hdr 0xffffffff stops walk",
+			build: func() []byte {
+				cfg := newExtCfg(cfgSpaceSize)
+				binary.LittleEndian.PutUint32(cfg[0x100:], 0xffffffff)
+				putExtCap(cfg, 0xffc, ExtCapIDSecPCIE, 1, 0)
+				return cfg
+			},
+			capID: ExtCapIDSecPCIE, capType: CapTypeExtended, wantErr: true,
+		},
+		{
+			name: "extended null cap id 0 ver 1 matches and chains",
+			build: func() []byte {
+				cfg := newExtCfg(cfgSpaceSize)
+				putExtCap(cfg, 0x100, 0, 1, 0x200)
+				putExtCap(cfg, 0x200, ExtCapIDSecPCIE, 1, 0)
+				return cfg
+			},
+			capID: 0, capType: CapTypeExtended, want: 0x100,
+		},
+		{
+			name: "extended last entry next 0",
+			build: func() []byte {
+				cfg := newExtCfg(cfgSpaceSize)
+				putExtCap(cfg, 0x100, 0, 1, 0x200)
+				putExtCap(cfg, 0x200, ExtCapIDSecPCIE, 1, 0)
+				return cfg
+			},
+			capID: ExtCapIDSecPCIE, capType: CapTypeExtended, want: 0x200,
+		},
+		{
+			name: "extended entry at 0xffc",
+			build: func() []byte {
+				cfg := newExtCfg(cfgSpaceSize)
+				putExtCap(cfg, 0x100, ExtCapIDSRIOV, 1, 0xffc)
+				putExtCap(cfg, 0xffc, ExtCapIDLMR, 1, 0)
+				return cfg
+			},
+			capID: ExtCapIDLMR, capType: CapTypeExtended, want: 0xffc,
+		},
+		{
+			name: "extended corrupt next below 0x100",
+			build: func() []byte {
+				cfg := newExtCfg(cfgSpaceSize)
+				putExtCap(cfg, 0x80, ExtCapIDSecPCIE, 1, 0)
+				putExtCap(cfg, 0x100, ExtCapIDSRIOV, 1, 0x80)
+				return cfg
+			},
+			capID: ExtCapIDSecPCIE, capType: CapTypeExtended, wantErr: true,
+		},
+		{name: "extended truncated 256B config", build: func() []byte { return newExtCfg(256) }, capID: ExtCapIDSecPCIE, capType: CapTypeExtended, wantErr: true},
+		{
+			name: "extended cycle terminates",
+			build: func() []byte {
+				cfg := newExtCfg(cfgSpaceSize)
+				putExtCap(cfg, 0x100, ExtCapIDSRIOV, 1, 0x200)
+				putExtCap(cfg, 0x200, ExtCapIDLMR, 1, 0x100)
+				return cfg
+			},
+			capID: ExtCapIDSecPCIE, capType: CapTypeExtended, wantErr: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dev, cleanup := devWithConfig(tc.build())
+			defer cleanup()
+			got, err := FindCapability(dev, tc.capID, tc.capType)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("FindCapability(0x%x, %d) error = %v, wantErr %v", tc.capID, tc.capType, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("FindCapability(0x%x, %d) = %#x, want %#x", tc.capID, tc.capType, got, tc.want)
 			}
 		})
 	}

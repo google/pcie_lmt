@@ -2921,3 +2921,82 @@ func TestTrainErrorIs(t *testing.T) {
 		})
 	}
 }
+
+func TestRetrainWithEQCachesSecPCIeCap(t *testing.T) {
+	const (
+		uspCap    = int32(0x40)
+		dspCap    = int32(0x80)
+		secExtCap = int32(0x200)
+	)
+	origReadWord, origReadLong, origWriteWord, origFindCap := pciReadWord, pciReadLong, pciWriteWord, pciFindCapability
+	t.Cleanup(func() {
+		pciReadWord, pciReadLong, pciWriteWord, pciFindCapability = origReadWord, origReadLong, origWriteWord, origFindCap
+	})
+
+	calls := 0
+	failLookup := true
+	pciFindCapability = func(_ pci.Dev, capID uint16, capType uint32) (int32, error) {
+		calls++
+		if failLookup {
+			return 0, errors.New("lookup failed")
+		}
+		if capID != pci.ExtCapIDSecPCIE || capType != pci.CapTypeExtended {
+			return 0, fmt.Errorf("unexpected lookup (%#x, %d)", capID, capType)
+		}
+		return secExtCap, nil
+	}
+	dspSta := uint16(pci.ExpLnkStaDLActive | 5)
+	eqWrites := 0
+	pciReadLong = func(_ pci.Dev, addr int32) uint32 {
+		if addr == dspCap+pci.ExpLnkCap {
+			return pci.ExpLnkCapLBNC
+		}
+		return 0
+	}
+	pciReadWord = func(_ pci.Dev, addr int32) uint16 {
+		if addr == dspCap+pci.ExpLnkSta {
+			return dspSta
+		}
+		if addr == uspCap+pci.ExpLnkSta {
+			return pci.ExpLnkStaDLActive | 5
+		}
+		return 0
+	}
+	pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
+		switch addr {
+		case secExtCap + pci.SecLnkCtl3:
+			if val&pci.SecLnkCtl3PerformEQ != 0 {
+				eqWrites++
+			}
+		case dspCap + pci.ExpLnkSta:
+			dspSta &^= val & pci.ExpLnkStaBWMgmt
+		case dspCap + pci.ExpLnkCtl:
+			if val&pci.ExpLnkCtlRetrain != 0 {
+				dspSta |= pci.ExpLnkStaBWMgmt
+			}
+		}
+	}
+
+	lt := &Linktest{
+		uspPCIeCapOffset:       uspCap,
+		dspPCIeCapOffset:       dspCap,
+		linkStatusPollInterval: time.Millisecond,
+		linkUpTimeout:          100 * time.Millisecond,
+		Cfg:                    &pb.LinkTrain{UspBdf: proto.String("0000:11:00.0"), DspBdf: proto.String("0000:10:01.1")},
+	}
+	var te *TrainError
+	if err := lt.retrainLink(true); !errors.As(err, &te) || te.Code != ErrSecPCIeExtCapNotFound {
+		t.Fatalf("first retrainLink(true) error = %v, want ErrSecPCIeExtCapNotFound", err)
+	}
+	failLookup = false
+	if err := lt.retrainLink(true); err != nil {
+		t.Fatalf("second retrainLink(true) error = %v, want nil", err)
+	}
+	failLookup = true
+	if err := lt.retrainLink(true); err != nil {
+		t.Fatalf("third retrainLink(true) error = %v, want nil", err)
+	}
+	if calls != 2 || eqWrites != 2 {
+		t.Errorf("calls=%d, eqWrites=%d, want 2, 2", calls, eqWrites)
+	}
+}

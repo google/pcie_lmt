@@ -39,6 +39,14 @@ import (
 	log "github.com/golang/glog"
 )
 
+// PCIe Base Specification Rev. 6.4 configuration space constants.
+const (
+	regStatus     = 0x06  // Status register (Sec. 7.5.1.1.4).
+	statusCapList = 0x10  // Status Capabilities List bit (Sec. 7.5.1.1.4).
+	extCapStart   = 0x100 // First PCIe Extended Capability offset (Sec. 7.6).
+	cfgSpaceSize  = 4096  // PCIe extended config space size (Sec. 7.6).
+)
+
 // Dev exports the pciutils' device struct.
 type Dev struct {
 	cptr *C.struct_pci_dev
@@ -104,25 +112,38 @@ func WriteLong(dev Dev, addr int32, val uint32) {
 	C.pci_write_long(dev.cptr, C.int(addr), C.uint(val))
 }
 
+// readByteLocked, readWordLocked, and readLongLocked require callers to hold m.
+func readByteLocked(dev Dev, addr int32) uint8 {
+	return uint8(C.pci_read_byte(dev.cptr, C.int(addr)))
+}
+
+func readWordLocked(dev Dev, addr int32) uint16 {
+	return uint16(C.pci_read_word(dev.cptr, C.int(addr)))
+}
+
+func readLongLocked(dev Dev, addr int32) uint32 {
+	return uint32(C.pci_read_long(dev.cptr, C.int(addr)))
+}
+
 // ReadByte exports pciutils.pci_read_byte().
 func ReadByte(dev Dev, addr int32) uint8 {
 	m.Lock()
 	defer m.Unlock()
-	return uint8(C.pci_read_byte(dev.cptr, C.int(addr)))
+	return readByteLocked(dev, addr)
 }
 
 // ReadWord exports pciutils.pci_read_word().
 func ReadWord(dev Dev, addr int32) uint16 {
 	m.Lock()
 	defer m.Unlock()
-	return uint16(C.pci_read_word(dev.cptr, C.int(addr)))
+	return readWordLocked(dev, addr)
 }
 
 // ReadLong exports pciutils.pci_read_long().
 func ReadLong(dev Dev, addr int32) uint32 {
 	m.Lock()
 	defer m.Unlock()
-	return uint32(C.pci_read_long(dev.cptr, C.int(addr)))
+	return readLongLocked(dev, addr)
 }
 
 // GetNext exports the next pointer of a Dev.
@@ -221,17 +242,6 @@ func (dev Dev) FindDSP() (Dev, error) {
 	return Dev{cptr: dsp}, nil
 }
 
-// GetUSP identifies the USP of an DSP device.
-func (dev Dev) GetUSP() Dev {
-	m.Lock()
-	defer m.Unlock()
-	if dev.cptr.hdrtype != 1 {
-		return Dev{}
-	}
-	bus := C.pci_read_byte(dev.cptr, C.PCI_SECONDARY_BUS)
-	return Dev{cptr: C.pci_get_dev(Access, 0, C.int(bus), 0, 0)}
-}
-
 // BDFString gets a device's BDF as a string, or "invalid" if dev is not a valid device.
 func (dev Dev) BDFString() string {
 	if dev.cptr == nil {
@@ -245,21 +255,100 @@ func devAt(domain int, bus, dev, fn uint8) Dev {
 	return Dev{cptr: &C.struct_pci_dev{domain: C.int(domain), bus: C.u8(bus), dev: C.u8(dev), _func: C.u8(fn)}}
 }
 
+// devWithConfig returns a Dev backed by a cached copy of cfg padded with 0xff to cfgSpaceSize, for tests.
+func devWithConfig(cfg []byte) (Dev, func()) {
+	buf := make([]byte, cfgSpaceSize)
+	for i := range buf {
+		buf[i] = 0xff
+	}
+	copy(buf, cfg)
+	p := C.CBytes(buf)
+	dev := devAt(0, 0, 0, 0)
+	C.pci_setup_cache(dev.cptr, (*C.u8)(p), cfgSpaceSize)
+	return dev, func() { C.free(p) }
+}
+
 // Valid returns whether Dev represents a valid device.
 func (dev Dev) Valid() bool {
 	return dev.cptr != nil
 }
 
-// FindCapability searches the PCI device's capability list for a capability with the given ID.
+// findNormalCap walks conventional PCI capabilities (0x40..0xff). Caller must hold m.
+func findNormalCap(dev Dev, capID uint16) (int32, bool) {
+	// Bail out if Status reads 0xffff (unresponsive/unreadable) or lacks the Capabilities List bit.
+	if st := readWordLocked(dev, regStatus); st == 0xffff || st&statusCapList == 0 {
+		return 0, false
+	}
+	// Read the head pointer from RegCapPtr and reject raw 0xff before masking reserved bits (0xff &^ 3 == 0xfc).
+	rawPtr := readByteLocked(dev, RegCapPtr)
+	if rawPtr == 0xff {
+		return 0, false
+	}
+	// Walk dword-aligned slots in 0x40..0xfc; next == 0 exits via addr >= 0x40, and seen stops cycles.
+	var seen [extCapStart / 4]bool
+	for addr := int32(rawPtr) &^ 3; addr >= 0x40 && addr < extCapStart && !seen[addr/4]; {
+		seen[addr/4] = true
+		// Read the capability ID (low byte) and next pointer (high byte); stop if ID is 0xff.
+		hdr := readWordLocked(dev, addr)
+		id := uint8(hdr)
+		if id == 0xff {
+			break
+		}
+		if uint16(id) == capID {
+			return addr, true
+		}
+		// Advance to the next dword-aligned offset, rejecting raw 0xff before masking reserved bits.
+		next := uint8(hdr >> 8)
+		if next == 0xff {
+			break
+		}
+		addr = int32(next) &^ 3
+	}
+	return 0, false
+}
+
+// findExtendedCap walks PCIe extended capabilities (0x100..0xffc). Caller must hold m.
+func findExtendedCap(dev Dev, capID uint16) (int32, bool) {
+	// Bail out if the device lacks a PCI Express capability; extended config space requires PCIe.
+	if _, ok := findNormalCap(dev, CapIDExp); !ok {
+		return 0, false
+	}
+	// Walk dword-aligned slots in 0x100..0xffc; next == 0 exits via addr >= extCapStart, and seen stops cycles.
+	var seen [cfgSpaceSize / 4]bool
+	for addr := int32(extCapStart); addr >= extCapStart && addr <= cfgSpaceSize-4 && !seen[addr/4]; {
+		seen[addr/4] = true
+		// Read the 32-bit header (ID in bits 15:0, next offset in bits 31:20); stop on 0 or 0xffffffff.
+		hdr := readLongLocked(dev, addr)
+		if hdr == 0 || hdr == 0xffffffff {
+			break
+		}
+		if uint16(hdr&0xffff) == capID {
+			return addr, true
+		}
+		// Advance to the next dword-aligned offset (bits 31:20), clearing reserved low bits.
+		addr = int32((hdr >> 20) & 0xffc)
+	}
+	return 0, false
+}
+
+// FindCapability searches the PCI device's capability list by reading live config space without caching.
 // capType specifies whether it is a conventional PCI capability (CapTypeNormal) or a PCIe extended capability (CapTypeExtended).
 // It returns the offset of the capability structure.
 func FindCapability(dev Dev, capID uint16, capType uint32) (int32, error) {
-	m.Lock()
-	defer m.Unlock()
-
-	capPtr := C.pci_find_cap(dev.cptr, C.uint(capID), C.uint(capType))
-	if capPtr == nil {
+	if !dev.Valid() {
 		return 0, fmt.Errorf("PCI capability 0x%x (type %d) not found on device %s", capID, capType, dev.BDFString())
 	}
-	return int32(capPtr.addr), nil
+	m.Lock()
+	defer m.Unlock()
+	switch capType {
+	case CapTypeNormal:
+		if addr, ok := findNormalCap(dev, capID); ok {
+			return addr, nil
+		}
+	case CapTypeExtended:
+		if addr, ok := findExtendedCap(dev, capID); ok {
+			return addr, nil
+		}
+	}
+	return 0, fmt.Errorf("PCI capability 0x%x (type %d) not found on device %s", capID, capType, dev.BDFString())
 }
