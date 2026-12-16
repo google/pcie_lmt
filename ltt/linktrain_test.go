@@ -2105,9 +2105,10 @@ func TestCheckClassifiesUnreachableUsp(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pciReadWord = func(dev pci.Dev, addr int32) uint16 { return tc.read }
+			stubDspL0Word(tc.read)
 			lt := &Linktest{
-				Cfg: &pb.LinkTrain{UspBdf: proto.String("0000:00:00.0")},
+				dspPCIeCapOffset: 0x40,
+				Cfg:              &pb.LinkTrain{UspBdf: proto.String("0000:00:00.0")},
 				chks: []*pb.LinkTrain_PciConfigField{
 					{
 						Name:     "Speed",
@@ -2129,7 +2130,7 @@ func TestCheckClassifiesUnreachableUsp(t *testing.T) {
 				seriesID:  []string{"speed", "width"},
 				seriesCnt: []int32{0, 0},
 			}
-			if got := lt.check(0); got != tc.want {
+			if got := lt.check(t.Context(), 0); got != tc.want {
 				t.Errorf("check() with config space reading 0x%04x = %v, want %v", tc.read, got, tc.want)
 			}
 		})
@@ -2142,10 +2143,11 @@ func TestCheckClassifiesUnreachableUsp(t *testing.T) {
 func TestCheckDoesNotEmitMeasurementsWhenUnreachable(t *testing.T) {
 	origReadWord := pciReadWord
 	defer func() { pciReadWord = origReadWord }()
-	pciReadWord = func(dev pci.Dev, addr int32) uint16 { return 0xffff }
+	stubDspL0Word(0xffff)
 
 	lt := &Linktest{
-		Cfg: &pb.LinkTrain{UspBdf: proto.String("0000:00:00.0")},
+		dspPCIeCapOffset: 0x40,
+		Cfg:              &pb.LinkTrain{UspBdf: proto.String("0000:00:00.0")},
 		chks: []*pb.LinkTrain_PciConfigField{
 			{
 				Name:     "Speed",
@@ -2162,7 +2164,7 @@ func TestCheckDoesNotEmitMeasurementsWhenUnreachable(t *testing.T) {
 
 	// No OcpInit here on purpose: if check() tried to emit an artifact it would write to a stale
 	// or nil pipe rather than returning early.
-	if got := lt.check(0); got != checkUnreachable {
+	if got := lt.check(t.Context(), 0); got != checkUnreachable {
 		t.Fatalf("check() = %v, want %v", got, checkUnreachable)
 	}
 	if lt.seriesCnt[0] != 0 {
@@ -2306,32 +2308,49 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 		}
 		return 0, fmt.Errorf("unexpected cap lookup 0x%x (type %d)", capID, capType)
 	}
+	recordUspRead := func() {
+		f.uspReads++
+		if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
+			f.uspMidRetrain++
+		}
+	}
 	pciReadLong = func(_ pci.Dev, addr int32) uint32 {
 		switch addr {
 		case fakeDspCap + pci.ExpDevCap2:
 			return f.dspDevCap2
 		case fakeUspCap + pci.ExpDevCap2:
+			recordUspRead()
 			return f.uspDevCap2
 		case fakeDspCap + pci.ExpLnkCap2:
 			return f.dspLnkCap2
 		case fakeUspCap + pci.ExpLnkCap2:
+			recordUspRead()
 			return f.uspLnkCap2
 		case fakeDspCap + pci.ExpLnkCap:
 			return f.dspLnkCap
 		case fakeUspCap + pci.ExpLnkCap:
+			recordUspRead()
 			return f.uspLnkCap
 		}
 		return 0
 	}
 	pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 		switch addr {
+		case pci.RegVendorID:
+			recordUspRead()
+			if f.uspAllOnes || f.down {
+				return 0xffff
+			}
+			return 0x1ae0
 		case fakeDspCap + pci.ExpFlags:
 			return f.dspFlags
 		case fakeUspCap + pci.ExpFlags:
+			recordUspRead()
 			return f.uspFlags
 		case fakeDspCap + pci.ExpDevCtl2:
 			return f.dspDevCtl2
 		case fakeUspCap + pci.ExpDevCtl2:
+			recordUspRead()
 			return f.uspDevCtl2
 		case fakeDspCap + pci.ExpLnkCtl:
 			return f.lnkctl
@@ -2360,10 +2379,7 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			}
 			return f.lastDspSta
 		case fakeUspCap + pci.ExpLnkSta:
-			f.uspReads++
-			if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
-				f.uspMidRetrain++
-			}
+			recordUspRead()
 			if f.uspAllOnes || f.down {
 				return 0xffff
 			}
@@ -4338,5 +4354,277 @@ func TestTrainingHelpersDspL0Gating(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func stubDspL0Word(usp uint16) {
+	pciReadWord = func(_ pci.Dev, addr int32) uint16 {
+		if addr == 0x40+pci.ExpLnkSta {
+			return pci.ExpLnkStaDLActive | 5
+		}
+		return usp
+	}
+}
+
+func newSpeedCheckField(state pb.LinkTrain_PciConfigField_StateEnum) *pb.LinkTrain_PciConfigField {
+	return &pb.LinkTrain_PciConfigField{
+		Name: "Speed", State: state, Addr: uint32(fakeUspCap + pci.ExpLnkSta),
+		Size: pb.LinkTrain_PciConfigField_UINT16, Mask: pci.ExpLnkStaSpeedMask, Expected: proto.Uint32(5),
+	}
+}
+
+func newConfigField(addr uint32, sz pb.LinkTrain_PciConfigField_SizeEnum, mask uint32, st pb.LinkTrain_PciConfigField_StateEnum) *pb.LinkTrain_PciConfigField {
+	return &pb.LinkTrain_PciConfigField{Name: "F", Addr: addr, Size: sz, Mask: mask, State: st}
+}
+
+func TestCheckGatingOnDspL0(t *testing.T) {
+	sChk, sPass := pb.LinkTrain_PciConfigField_S_CHECK, pb.LinkTrain_PciConfigField_S_PASS
+	for _, tc := range []struct {
+		name           string
+		initSt, wantSt pb.LinkTrain_PciConfigField_StateEnum
+		queue          []uint16
+		constDsp       uint16
+		down           bool
+		wantRes        checkResult
+		wantReads      int
+	}{
+		{"waits for transient LT", sChk, sPass, []uint16{pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, pci.ExpLnkStaDLActive | 5}, 0, false, checkPass, 1},
+		{"clears stale S_PASS when DSP down", sPass, sChk, nil, 0, true, checkUnreachable, 0},
+		{"clears stale S_PASS when DSP stuck LT", sPass, sChk, nil, pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, false, checkNotL0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newCTOFakeLink(t)
+			f.queue, f.constDsp, f.down = tc.queue, tc.constDsp, tc.down
+			lt := newShortTimeoutLT()
+			lt.chks = []*pb.LinkTrain_PciConfigField{newSpeedCheckField(tc.initSt)}
+			lt.seriesID, lt.seriesCnt = []string{"speed"}, []int32{0}
+			if got := lt.check(t.Context(), 0); got != tc.wantRes || lt.chks[0].GetState() != tc.wantSt || f.uspReads != tc.wantReads || f.uspMidRetrain != 0 {
+				t.Errorf("check()=(%v,%v) uspReads=%d mid=%d, want (%v,%v)/%d/0", got, lt.chks[0].GetState(), f.uspReads, f.uspMidRetrain, tc.wantRes, tc.wantSt, tc.wantReads)
+			}
+		})
+	}
+}
+
+func TestRecordRestoreAndLogGating(t *testing.T) {
+	u8, u16, u32 := pb.LinkTrain_PciConfigField_UINT8, pb.LinkTrain_PciConfigField_UINT16, pb.LinkTrain_PciConfigField_UINT32
+	sRec, sLog, sLogged := pb.LinkTrain_PciConfigField_S_RECOVER, pb.LinkTrain_PciConfigField_S_LOG, pb.LinkTrain_PciConfigField_S_LOGGED
+	uspSta, uspCtl2, uspCap2 := uint32(fakeUspCap+pci.ExpLnkSta), uint32(fakeUspCap+pci.ExpDevCtl2), uint32(fakeUspCap+pci.ExpDevCap2)
+
+	t.Run("all-ones unreachable vs live USP", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		origRB, origWB := pciReadByte, pciWriteByte
+		t.Cleanup(func() { pciReadByte, pciWriteByte = origRB, origWB })
+		bReg, bWrites := uint8(0xff), 0
+		pciReadByte = func(pci.Dev, int32) uint8 { return bReg }
+		pciWriteByte = func(_ pci.Dev, _ int32, v uint8) { bReg = v; bWrites++ }
+
+		// Live USP (VendorID=0x1ae0): legitimate UINT8 0xff passes record -> restore -> log -> check.
+		lt := newShortTimeoutLT()
+		lt.recs = []*pb.LinkTrain_PciConfigField{newConfigField(0x3c, u8, 0xff, sRec)}
+		lt.logs = []*pb.LinkTrain_PciConfigField{newConfigField(0x3c, u8, 0xff, sLog)}
+		if err := lt.record(); err != nil || lt.recs[0].GetVal() != 0xff {
+			t.Fatalf("live record()=(%v,%#x), want (nil,0xff)", err, lt.recs[0].GetVal())
+		}
+		lt.restore(t.Context())
+		lt.log()
+		if bWrites != 1 || bReg != 0xff || lt.logs[0].GetState() != sLogged || lt.logs[0].GetVal() != 0xff {
+			t.Errorf("live 0xff: writes=%d reg=%#x log=(%v,%#x)", bWrites, bReg, lt.logs[0].GetState(), lt.logs[0].GetVal())
+		}
+		chk := &pb.LinkTrain_PciConfigField{Name: "F", Addr: 0x3c, Size: u8, Mask: 0xff, State: pb.LinkTrain_PciConfigField_S_CHECK, Expected: proto.Uint32(0xff)}
+		lt.chks, lt.seriesID, lt.seriesCnt = []*pb.LinkTrain_PciConfigField{chk}, []string{"int"}, []int32{0}
+		if got := lt.check(t.Context(), 0); got != checkPass || chk.GetState() != pb.LinkTrain_PciConfigField_S_PASS || lt.seriesCnt[0] != 1 {
+			t.Errorf("live 0xff check()=(%v,%v,%d), want (pass,S_PASS,1)", got, chk.GetState(), lt.seriesCnt[0])
+		}
+
+		// Unreachable USP (VendorID=0xffff): check clears stale S_PASS; record clears cached Vals across widths; log skips.
+		f.uspAllOnes, f.uspDevCap2, f.uspDevCtl2 = true, 0xffffffff, 0x1000
+		if got := lt.check(t.Context(), 1); got != checkUnreachable || chk.GetState() != pb.LinkTrain_PciConfigField_S_CHECK || lt.seriesCnt[0] != 1 {
+			t.Errorf("dead 0xff check()=(%v,%v,%d), want (unreachable,S_CHECK,1)", got, chk.GetState(), lt.seriesCnt[0])
+		}
+		for _, tc := range []struct {
+			name       string
+			addr, mask uint32
+			size       pb.LinkTrain_PciConfigField_SizeEnum
+		}{{"UINT8", 0x20, 0xff, u8}, {"UINT16", uspSta, 0xffff, u16}, {"UINT32", uspCap2, 0xffffffff, u32}} {
+			lt := newShortTimeoutLT()
+			lt.recs = []*pb.LinkTrain_PciConfigField{newConfigField(uspCtl2, u16, 0xffff, sRec), newConfigField(tc.addr, tc.size, tc.mask, sRec)}
+			if err := lt.record(); !isLinkDown(err) || lt.recs[0].Val != nil || lt.recs[1].Val != nil {
+				t.Fatalf("%s record()=%v Vals=(%v,%v), want ErrLinkDown/nil", tc.name, err, lt.recs[0].Val, lt.recs[1].Val)
+			}
+			dspBefore := f.dspReads
+			lt.restore(t.Context())
+			if f.dspReads != dspBefore {
+				t.Errorf("%s restore(nil Vals) dspReads=%d, want 0", tc.name, f.dspReads-dspBefore)
+			}
+		}
+		lt.logs = []*pb.LinkTrain_PciConfigField{newConfigField(uspSta, u16, 0xffff, sLog), newConfigField(uspCtl2, u16, 0xffff, sLog)}
+		lt.log()
+		if lt.logs[0].GetState() != sLog || lt.logs[1].GetState() != sLog {
+			t.Errorf("log(0xffff) states=(%v,%v), want S_LOG", lt.logs[0].GetState(), lt.logs[1].GetState())
+		}
+	})
+
+	t.Run("record and log gate on DSP L0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			down     bool
+			constDsp uint16
+			queue    []uint16
+			wantCode TrainErrorCode
+		}{
+			{"down", true, 0, nil, ErrLinkDown},
+			{"stuckLT", false, pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, nil, ErrLinkUpTimeout},
+			{"transientLT", false, 0, []uint16{pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, pci.ExpLnkStaDLActive | 5}, ErrNone},
+		} {
+			f := newGen5FakeLink(t)
+			f.down, f.constDsp, f.queue, f.uspDevCtl2 = tc.down, tc.constDsp, tc.queue, 0x1000
+			lt := newShortTimeoutLT()
+			lt.recs = []*pb.LinkTrain_PciConfigField{newConfigField(uspCtl2, u16, 0xffff, sRec)}
+			lt.logs = []*pb.LinkTrain_PciConfigField{newConfigField(uspCtl2, u16, 0xffff, sLog)}
+			err := lt.record()
+			lt.log()
+			if tc.wantCode == ErrNone {
+				if err != nil || lt.recs[0].GetVal() != 0x1000 || lt.logs[0].GetState() != sLogged || f.uspMidRetrain != 0 {
+					t.Errorf("%s: err=%v rec=%#x log=%v mid=%d", tc.name, err, lt.recs[0].GetVal(), lt.logs[0].GetState(), f.uspMidRetrain)
+				}
+			} else if !errors.Is(err, &TrainError{Code: tc.wantCode}) || lt.logs[0].GetState() != sLog || f.uspReads != 0 || f.uspMidRetrain != 0 {
+				t.Errorf("%s: err=%v log=%v uspReads=%d mid=%d", tc.name, err, lt.logs[0].GetState(), f.uspReads, f.uspMidRetrain)
+			}
+		}
+	})
+
+	t.Run("restore RMW masks, mid-list abort, and L0 gating", func(t *testing.T) {
+		f := newGen5FakeLink(t)
+		origRB, origWB, origWL := pciReadByte, pciWriteByte, pciWriteLong
+		t.Cleanup(func() { pciReadByte, pciWriteByte, pciWriteLong = origRB, origWB, origWL })
+		bVal, lVal, writes := uint8(0xa5), uint32(0x12345678), 0
+		f.uspDevCtl2, f.uspDevCap2 = 0x1234, lVal
+		pciReadByte = func(pci.Dev, int32) uint8 { return bVal }
+		pciWriteByte = func(_ pci.Dev, _ int32, v uint8) { bVal = v; writes++ }
+		origWW := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) { origWW(d, a, v); writes++ }
+		pciWriteLong = func(_ pci.Dev, _ int32, v uint32) { lVal = v; writes++ }
+
+		rec := func(addr uint32, sz pb.LinkTrain_PciConfigField_SizeEnum, mask, val uint32) *pb.LinkTrain_PciConfigField {
+			r := newConfigField(addr, sz, mask, sRec)
+			r.Val = proto.Uint32(val)
+			return r
+		}
+		lt := newShortTimeoutLT()
+		lt.recs = []*pb.LinkTrain_PciConfigField{rec(0x20, u8, 0x0f, 0x03), rec(uspCtl2, u16, 0x00ff, 0x0056), rec(uspCap2, u32, 0x00ff0000, 0x00ab0000)}
+		lt.restore(t.Context())
+		if writes != 3 || bVal != 0xa3 || f.uspDevCtl2 != 0x1256 || lVal != 0x12ab5678 {
+			t.Fatalf("RMW restore writes=%d vals=(%#x,%#x,%#x)", writes, bVal, f.uspDevCtl2, lVal)
+		}
+
+		// Link-down, unreachable all-ones mid-list abort (field 1 untouched), and stuck-LT (with live uspDevCtl2).
+		writes = 0
+		lt.recs = []*pb.LinkTrain_PciConfigField{rec(uspCtl2, u16, 0xffff, 0x1000), rec(uspCap2, u32, 0xffffffff, 0x55667788)}
+		f.down = true
+		if got := lt.check(t.Context(), 0); got != checkPass {
+			t.Errorf("empty chks check()=%v, want pass", got)
+		}
+		lt.restore(t.Context())
+		f.down, f.uspAllOnes, f.uspDevCtl2, lVal = false, true, 0xffff, 0x11223344
+		lt.restore(t.Context())
+		uspBeforeLT := f.uspReads
+		f.uspAllOnes, f.uspDevCtl2, f.constDsp = false, 0x1000, pci.ExpLnkStaDLActive|pci.ExpLnkStaTrain|5
+		lt.restore(t.Context())
+		if writes != 0 || lVal != 0x11223344 || f.uspMidRetrain != 0 || f.uspReads != uspBeforeLT {
+			t.Errorf("restore guards: writes=%d lVal=%#x mid=%d uspDelta=%d", writes, lVal, f.uspMidRetrain, f.uspReads-uspBeforeLT)
+		}
+	})
+}
+
+func TestSilentFalsePassHardening(t *testing.T) {
+	cfg := &pb.LinkTrain{LinkTarget: &pb.PcieLinkTarget{AllLinks: proto.Bool(true)}}
+	sChk, sErr := pb.LinkTrain_PciConfigField_S_CHECK, pb.LinkTrain_PciConfigField_S_ERROR
+	tests := []struct {
+		name, wantVerdict string
+		iters, wantTotal  int32
+		wantState         pb.LinkTrain_PciConfigField_StateEnum
+		setup             func(*fakeSpeedStepLink, *Linktest)
+	}{
+		{"dropOnRetrain", deviceUnresponsiveVerdict, 1, 1, sChk, func(f *fakeSpeedStepLink, _ *Linktest) { f.dropOnRetrain = true }},
+		{"dropOnLaterIteration", deviceUnresponsiveVerdict, 2, 2, sChk, func(f *fakeSpeedStepLink, _ *Linktest) {
+			origWW := pciWriteWord
+			pciWriteWord = func(d pci.Dev, addr int32, val uint16) {
+				if addr == fakeDspCap+pci.ExpLnkCtl && val&pci.ExpLnkCtlRetrain != 0 && f.retrains >= 2 {
+					f.dropOnRetrain = true
+				}
+				origWW(d, addr, val)
+			}
+		}},
+		{"stuckLTOnLaterIteration", "ltt-failed", 2, 2, sChk, func(f *fakeSpeedStepLink, lt *Linktest) {
+			lt.logs = []*pb.LinkTrain_PciConfigField{newConfigField(uint32(fakeUspCap+pci.ExpDevCtl2), pb.LinkTrain_PciConfigField_UINT16, 0xffff, pb.LinkTrain_PciConfigField_S_LOG)}
+			origRW := pciReadWord
+			pciReadWord = func(d pci.Dev, addr int32) uint16 {
+				if addr == fakeDspCap+pci.ExpLnkSta && f.retrains >= 3 {
+					f.lastDspSta = pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 1
+					return f.lastDspSta
+				}
+				return origRW(d, addr)
+			}
+		}},
+		{"recordFail", deviceUnresponsiveVerdict, 1, 0, sChk, func(f *fakeSpeedStepLink, lt *Linktest) {
+			f.uspAllOnes, f.uspDevCtl2, lt.Cfg.CompletionTimeout = true, 0xffff, pb.LinkTrain_CTO_MS260_TO_MS900
+			lt.recs = []*pb.LinkTrain_PciConfigField{newConfigField(uint32(fakeUspCap+pci.ExpDevCtl2), pb.LinkTrain_PciConfigField_UINT16, 0xffff, pb.LinkTrain_PciConfigField_S_RECOVER)}
+		}},
+		{"initialCheckFail", "ltt-initial-checking-failed", 1, 1, sErr, func(f *fakeSpeedStepLink, _ *Linktest) { f.speed = 4 }},
+		{"zeroIterations", "ltt-failed", 0, 1, sChk, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, ocpPath := newCTOFakeLink(t)
+			lt := newShortTimeoutLT()
+			lt.Cfg.Iterations, lt.Cfg.Continue = tc.iters, proto.Bool(false)
+			lt.chks = []*pb.LinkTrain_PciConfigField{newSpeedCheckField(sChk)}
+			if tc.setup != nil {
+				tc.setup(f, lt)
+			}
+			stubLinkTrainEnv(t, []*Linktest{lt})
+			if pass, err := RunContext(t.Context(), cfg); err != nil || pass || lt.Pass || testRunEnd.GetResult() != ocppb.TestRunEnd_FAIL {
+				t.Fatalf("RunContext()=(%v,%v) lt.Pass=%v res=%v", pass, err, lt.Pass, testRunEnd.GetResult())
+			}
+			if lt.chks[0].GetState() != tc.wantState || f.uspMidRetrain != 0 {
+				t.Errorf("field state=%v mid=%d, want %v/0", lt.chks[0].GetState(), f.uspMidRetrain, tc.wantState)
+			}
+			if tc.name == "recordFail" && (f.retrains != 0 || len(f.devCtl2Writes) != 0) {
+				t.Errorf("recordFail retrains=%d devCtl2Writes=%v", f.retrains, f.devCtl2Writes)
+			}
+			if tc.name == "stuckLTOnLaterIteration" && lt.logs[0].GetState() != pb.LinkTrain_PciConfigField_S_LOG {
+				t.Errorf("stuckLT log state=%v, want S_LOG", lt.logs[0].GetState())
+			}
+			raw, err := os.ReadFile(ocpPath)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q): %v", ocpPath, err)
+			}
+			sEnds, tEnds, dIdx, sIdx, eIdx := 0, 0, -1, -1, -1
+			var gotVerdict, gotStatus string
+			var gotTotal int32
+			for idx, dec := 0, json.NewDecoder(strings.NewReader(string(raw))); dec.More(); idx++ {
+				var art struct {
+					TestStepArtifact struct {
+						Diagnosis            *struct{ Verdict string }
+						MeasurementSeriesEnd *struct{ TotalCount int32 }
+						TestStepEnd          *struct{ Status string }
+					}
+				}
+				if err := dec.Decode(&art); err != nil {
+					t.Fatalf("json.Decode(): %v", err)
+				}
+				switch a := art.TestStepArtifact; {
+				case a.Diagnosis != nil:
+					dIdx, gotVerdict = idx, a.Diagnosis.Verdict
+				case a.MeasurementSeriesEnd != nil:
+					sEnds, sIdx, gotTotal = sEnds+1, idx, a.MeasurementSeriesEnd.TotalCount
+				case a.TestStepEnd != nil:
+					tEnds, eIdx, gotStatus = tEnds+1, idx, a.TestStepEnd.Status
+				}
+			}
+			if sEnds != 1 || tEnds != 1 || dIdx < 0 || dIdx >= sIdx || sIdx >= eIdx || gotStatus != "COMPLETE" || gotTotal != tc.wantTotal || gotVerdict != tc.wantVerdict {
+				t.Errorf("OCP ends=(%d,%d) idx=(%d,%d,%d) st=%q tot=%d v=%q", sEnds, tEnds, dIdx, sIdx, eIdx, gotStatus, gotTotal, gotVerdict)
+			}
+		})
 	}
 }

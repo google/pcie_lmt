@@ -692,7 +692,9 @@ var (
 	pciReadByte       = pci.ReadByte
 	pciReadWord       = pci.ReadWord
 	pciReadLong       = pci.ReadLong
+	pciWriteByte      = pci.WriteByte
 	pciWriteWord      = pci.WriteWord
+	pciWriteLong      = pci.WriteLong
 	pciFindCapability = pci.FindCapability
 	findDSP           = (pci.Dev).FindDSP
 )
@@ -1321,8 +1323,10 @@ const (
 	checkPass checkResult = iota
 	// checkFail means at least one checked field did not match its expected value.
 	checkFail
-	// checkUnreachable means a config space read returned all ones, i.e. the USP did not respond.
-	// The values read carry no information, so the link is neither known good nor known bad.
+	// checkNotL0 means the DSP remained stuck in Link Training, so no USP read was attempted.
+	checkNotL0
+	// checkUnreachable means the link is down or a config space read returned all ones, i.e. the
+	// USP did not respond. The link is neither known good nor known bad.
 	checkUnreachable
 )
 
@@ -1332,6 +1336,8 @@ func (r checkResult) String() string {
 		return "pass"
 	case checkFail:
 		return "fail"
+	case checkNotL0:
+		return "not_l0"
 	case checkUnreachable:
 		return "unreachable"
 	default:
@@ -1364,34 +1370,51 @@ func isUnreachableRead(size pb.LinkTrain_PciConfigField_SizeEnum, raw uint32) bo
 	}
 }
 
-// check checks config registers of an USP against the proto spec.
-//
-// It stops at the first read that indicates the USP is not responding and returns
-// checkUnreachable. In that case no measurement is emitted and no field state is updated, because
-// an all-ones read is not a measurement of the link: comparing it against the spec would report a
-// simultaneous speed and width mismatch on hardware that may be perfectly healthy.
-func (lt *Linktest) check(iteration int) checkResult {
+// isFieldReadUnreachable reports whether raw is all ones because dev stopped responding.
+// Confirming Vendor ID (0x00) on the cold all-ones path avoids rejecting live registers that
+// legitimately hold all ones (e.g., UINT8 Interrupt Line = 0xff or BAR/mask DWORDs).
+func isFieldReadUnreachable(dev pci.Dev, size pb.LinkTrain_PciConfigField_SizeEnum, raw uint32) bool {
+	return isUnreachableRead(size, raw) && isUnreachableWord(pciReadWord(dev, pci.RegVendorID))
+}
+
+// clearStaleFieldPass reverts S_PASS fields back to S_CHECK while preserving S_ERROR.
+func (lt *Linktest) clearStaleFieldPass() {
+	for _, f := range lt.chks {
+		if f.GetState() == pb.LinkTrain_PciConfigField_S_PASS {
+			f.State = pb.LinkTrain_PciConfigField_S_CHECK
+		}
+	}
+}
+
+// check checks config registers of an USP against the proto spec after waiting for DSP L0.
+// On non-L0 or unreachable all-ones reads, it reverts stale S_PASS fields to S_CHECK (preserving S_ERROR)
+// without emitting a measurement, returning checkUnreachable (link down/all-ones) or checkNotL0
+// (stuck in Link Training). Initial checks (iteration < 0) keep passing fields in S_CHECK.
+func (lt *Linktest) check(ctx context.Context, iteration int) checkResult {
 	usp := lt.Usp
 	chks := lt.chks
+	if len(chks) == 0 {
+		return checkPass
+	}
+	if dspLnkSta, err := lt.waitDspL0(); err != nil {
+		lt.clearStaleFieldPass()
+		log.ErrorContextf(ctx, "BDF:[%s]: [Iteration %4d] skipping USP field check: DSP LnkSta=0x%04x (%v)",
+			lt.Cfg.GetUspBdf(), iteration, dspLnkSta, err)
+		if isLinkDown(err) {
+			return checkUnreachable
+		}
+		return checkNotL0
+	}
 	result := checkPass
 
 	for i, f := range chks {
-		var v uint32
-		var valStr string
-		switch f.GetSize() {
-		case pb.LinkTrain_PciConfigField_UINT8:
-			v = uint32(pciReadByte(usp, int32(f.GetAddr())))
-			valStr = fmt.Sprintf("%2x", v)
-		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pciReadWord(usp, int32(f.GetAddr())))
-			valStr = fmt.Sprintf("%4x", v)
-		case pb.LinkTrain_PciConfigField_UINT32:
-			v = uint32(pciReadLong(usp, int32(f.GetAddr())))
-			valStr = fmt.Sprintf("%8x", v)
-		}
+		v := readField(usp, f)
+		hexWidth := (1 << f.GetSize()) * 2
+		valStr := fmt.Sprintf("%*x", hexWidth, v)
 
-		if isUnreachableRead(f.GetSize(), v) {
-			log.Errorf("BDF:[%s]: [Iteration %4d][Field %-25s] config space read returned all ones "+
+		if isFieldReadUnreachable(usp, f.GetSize(), v) {
+			lt.clearStaleFieldPass()
+			log.ErrorContextf(ctx, "BDF:[%s]: [Iteration %4d][Field %-25s] config space read returned all ones "+
 				"(0x%s); the USP is not responding, so the link state is unknown. Not scoring this as a "+
 				"field mismatch.", lt.Cfg.GetUspBdf(), iteration, f.GetName(), valStr)
 			return checkUnreachable
@@ -1415,7 +1438,7 @@ func (lt *Linktest) check(iteration int) checkResult {
 
 		if f.Expected == nil {
 			if f.GetState() != pb.LinkTrain_PciConfigField_S_ERROR {
-				log.Errorf("BDF:[%s]: [Iteration %4d][Field %-25s] Field check missing expected value", lt.Cfg.GetUspBdf(), iteration, f.GetName())
+				log.ErrorContextf(ctx, "BDF:[%s]: [Iteration %4d][Field %-25s] Field check missing expected value", lt.Cfg.GetUspBdf(), iteration, f.GetName())
 			}
 			f.State = pb.LinkTrain_PciConfigField_S_ERROR
 			result = checkFail
@@ -1423,15 +1446,16 @@ func (lt *Linktest) check(iteration int) checkResult {
 			fieldPass := (f.GetMask() & f.GetExpected()) == (f.GetMask() & v)
 			if !fieldPass {
 				result = checkFail
-				hexWidth := (1 << f.GetSize()) * 2
-				log.Errorf("BDF:[%s]: [Iteration %4d][Field %-25s] Field check mismatch: actual 0x%0*x, expected 0x%0*x (state %s)",
+				log.ErrorContextf(ctx, "BDF:[%s]: [Iteration %4d][Field %-25s] Field check mismatch: actual 0x%0*x, expected 0x%0*x (state %s)",
 					lt.Cfg.GetUspBdf(), iteration, f.GetName(), hexWidth, f.GetMask()&v, hexWidth, f.GetMask()&f.GetExpected(), f.GetState())
 			}
 			if f.GetState() == pb.LinkTrain_PciConfigField_S_CHECK || f.GetState() == pb.LinkTrain_PciConfigField_S_PASS {
 				v = f.GetMask() & v
 				f.Val = &v
 				if fieldPass {
-					f.State = pb.LinkTrain_PciConfigField_S_PASS
+					if iteration >= 0 {
+						f.State = pb.LinkTrain_PciConfigField_S_PASS
+					}
 				} else {
 					f.State = pb.LinkTrain_PciConfigField_S_ERROR
 				}
@@ -1441,77 +1465,107 @@ func (lt *Linktest) check(iteration int) checkResult {
 	return result
 }
 
+// readField reads a single PciConfigField of the configured width from dev.
+func readField(dev pci.Dev, f *pb.LinkTrain_PciConfigField) uint32 {
+	switch f.GetSize() {
+	case pb.LinkTrain_PciConfigField_UINT8:
+		return uint32(pciReadByte(dev, int32(f.GetAddr())))
+	case pb.LinkTrain_PciConfigField_UINT16:
+		return uint32(pciReadWord(dev, int32(f.GetAddr())))
+	case pb.LinkTrain_PciConfigField_UINT32:
+		return uint32(pciReadLong(dev, int32(f.GetAddr())))
+	default:
+		return 0
+	}
+}
+
 // log logs config register values of an USP according to the proto spec.
 func (lt *Linktest) log() {
-	usp := lt.Usp
+	if len(lt.logs) == 0 {
+		return
+	}
+	if _, err := lt.waitDspL0(); err != nil {
+		return
+	}
 	for _, f := range lt.logs {
-		var v uint32
-		switch f.GetSize() {
-		case pb.LinkTrain_PciConfigField_UINT8:
-			v = uint32(pci.ReadByte(usp, int32(f.GetAddr())))
-		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pciReadWord(usp, int32(f.GetAddr())))
-		case pb.LinkTrain_PciConfigField_UINT32:
-			v = uint32(pci.ReadLong(usp, int32(f.GetAddr())))
+		v := readField(lt.Usp, f)
+		if isFieldReadUnreachable(lt.Usp, f.GetSize(), v) {
+			return
 		}
-		v = v & f.GetMask()
+		v &= f.GetMask()
 		f.Val = &v
 		f.State = pb.LinkTrain_PciConfigField_S_LOGGED
 	}
 }
 
 // record records config register values of an USP that will be restored later.
-func (lt *Linktest) record() {
-	usp := lt.Usp
-	for _, f := range lt.recs {
-		var v uint32
-		switch f.GetSize() {
-		case pb.LinkTrain_PciConfigField_UINT8:
-			v = uint32(pci.ReadByte(usp, int32(f.GetAddr())))
-		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pciReadWord(usp, int32(f.GetAddr())))
-		case pb.LinkTrain_PciConfigField_UINT32:
-			v = uint32(pci.ReadLong(usp, int32(f.GetAddr())))
+func (lt *Linktest) record() (err error) {
+	if len(lt.recs) == 0 {
+		return nil
+	}
+	defer func() {
+		if err != nil {
+			for _, r := range lt.recs {
+				r.Val = nil
+			}
 		}
-		v = v & f.GetMask()
+	}()
+	if dspLnkSta, err := lt.waitDspL0(); err != nil {
+		return fmt.Errorf("failed to record USP config registers (DSP LnkSta=0x%04x): %w", dspLnkSta, err)
+	}
+	for _, f := range lt.recs {
+		v := readField(lt.Usp, f)
+		if isFieldReadUnreachable(lt.Usp, f.GetSize(), v) {
+			return &TrainError{Code: ErrLinkDown, Message: fmt.Sprintf("USP config register %s at 0x%x read all ones (0x%x)", f.GetName(), f.GetAddr(), v)}
+		}
+		v &= f.GetMask()
 		f.Val = &v
 	}
+	return nil
 }
 
 // restore restores the recorded config register values.
-func (lt *Linktest) restore() {
+func (lt *Linktest) restore(ctx context.Context) {
+	if !slices.ContainsFunc(lt.recs, func(f *pb.LinkTrain_PciConfigField) bool { return f.Val != nil }) {
+		return
+	}
+	if dspLnkSta, err := lt.waitDspL0(); err != nil {
+		log.WarningContextf(ctx, "BDF:[%s]: Skipping USP config restore: DSP LnkSta=0x%04x (%v)",
+			lt.Cfg.GetUspBdf(), dspLnkSta, err)
+		return
+	}
 	usp := lt.Usp
 	for _, f := range lt.recs {
-		var v uint32
-		// Conducts read-modify-write
-		switch f.GetSize() {
-		case pb.LinkTrain_PciConfigField_UINT8:
-			v = uint32(pci.ReadByte(usp, int32(f.GetAddr()))) & (0xff ^ f.GetMask())
-		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pciReadWord(usp, int32(f.GetAddr()))) & (0xffff ^ f.GetMask())
-		case pb.LinkTrain_PciConfigField_UINT32:
-			v = uint32(pci.ReadLong(usp, int32(f.GetAddr()))) & (0xffffffff ^ f.GetMask())
+		if f.Val == nil {
+			continue
 		}
-		v = v | (f.GetVal() & f.GetMask())
+		cur := readField(usp, f)
+		if isFieldReadUnreachable(usp, f.GetSize(), cur) {
+			log.WarningContextf(ctx, "BDF:[%s]: Stopping USP config restore at %s (0x%x): read all ones (0x%x)",
+				lt.Cfg.GetUspBdf(), f.GetName(), f.GetAddr(), cur)
+			return
+		}
+		v := (cur &^ f.GetMask()) | (f.GetVal() & f.GetMask())
 		switch f.GetSize() {
 		case pb.LinkTrain_PciConfigField_UINT8:
-			pci.WriteByte(usp, int32(f.GetAddr()), uint8(v))
+			pciWriteByte(usp, int32(f.GetAddr()), uint8(v))
 		case pb.LinkTrain_PciConfigField_UINT16:
 			pciWriteWord(usp, int32(f.GetAddr()), uint16(v))
 		case pb.LinkTrain_PciConfigField_UINT32:
-			pci.WriteLong(usp, int32(f.GetAddr()), uint32(v))
+			pciWriteLong(usp, int32(f.GetAddr()), uint32(v))
 		}
 	}
 }
 
-// recordInitialCheckFail records the outcome of a failed initial check: it logs the field values,
-// marks the link failed, fills in diag and emits it. res must not be checkPass.
-//
-// checkUnreachable and checkFail are kept apart because they support different repair actions. An
-// unresponsive device produced no measurement at all, so the pass and fail counts are deliberately
-// left alone: no iteration ran and no field was observed, so there is nothing to count.
+// recordInitialCheckFail records a failed initial record() or check(-1). It logs S_LOG fields
+// only on checkFail (skipping lt.log() on checkUnreachable and checkNotL0), clears stale S_PASS,
+// marks the link failed, and emits diag. checkUnreachable leaves pass/fail counts untouched.
+// res must not be checkPass.
 func (lt *Linktest) recordInitialCheckFail(res checkResult, diag *ocppb.Diagnosis) {
-	lt.log()
+	if res == checkFail {
+		lt.log()
+	}
+	lt.clearStaleFieldPass()
 	lt.Pass = false
 	diag.Type = ocppb.Diagnosis_FAIL
 
@@ -1545,9 +1599,7 @@ func (lt *Linktest) recordInitialCheckFail(res checkResult, diag *ocppb.Diagnosi
 var trainLoop = func(ctx context.Context, lt *Linktest) {
 	cfg := lt.Cfg
 	itr := int(cfg.GetIterations())
-
-	// Records the fields to be restored.
-	lt.record()
+	lt.Pass = false
 
 	// OCP TestStepStart
 	lt.hwinfo = lt.Usp.BDFString()
@@ -1612,22 +1664,43 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 		}
 		outputArtifact(outArti)
 	}
+	canceled := false
+	defer func() {
+		for i, id := range lt.seriesID {
+			if id != "" {
+				outputArtifact(&ocppb.OutputArtifact{Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: &ocppb.TestStepArtifact{
+					Artifact: &ocppb.TestStepArtifact_MeasurementSeriesEnd{MeasurementSeriesEnd: &ocppb.MeasurementSeriesEnd{MeasurementSeriesId: id, TotalCount: lt.seriesCnt[i]}}, TestStepId: lt.hwinfo,
+				}}})
+			}
+		}
+		st := ocppb.TestRunEnd_COMPLETE
+		if canceled {
+			st = ocppb.TestRunEnd_ERROR
+		}
+		outputArtifact(&ocppb.OutputArtifact{Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: &ocppb.TestStepArtifact{
+			Artifact: &ocppb.TestStepArtifact_TestStepEnd{TestStepEnd: &ocppb.TestStepEnd{Status: st}}, TestStepId: lt.hwinfo,
+		}}})
+	}()
 
 	diag := &ocppb.Diagnosis{
 		Type:           ocppb.Diagnosis_UNKNOWN,
 		HardwareInfoId: lt.hwinfo,
 	}
 
-	// Initial checking: If it fails, quit testing.
-	//
-	// The unreachable branch is defensive rather than load-bearing. A device that was already
-	// absent at enumeration is filtered out by getLinks, since its Vendor ID reads all ones and
-	// fails vidChk. But getLinks runs once for the whole test and trainLoop then runs per link,
-	// concurrently when parallel is set, so neighbouring ports are being disabled and re-enabled
-	// while this link reaches its own initial check. Handling it costs a branch and fails safe.
-	if res := lt.check(-1); res != checkPass {
-		lt.recordInitialCheckFail(res, diag)
-		return
+	if ctx.Err() == nil {
+		if err := lt.record(); err != nil {
+			res := checkNotL0
+			if isLinkDown(err) {
+				res = checkUnreachable
+			}
+			log.ErrorContextf(ctx, "BDF:[%s]: Initial register record failed: %v", cfg.GetUspBdf(), err)
+			lt.recordInitialCheckFail(res, diag)
+			return
+		}
+		if res := lt.check(ctx, -1); res != checkPass {
+			lt.recordInitialCheckFail(res, diag)
+			return
+		}
 	}
 
 	// Apply optional Completion Timeout override strictly after lt.record() and
@@ -1677,17 +1750,20 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 		// Link Status, or from check() below on the paths where no training error was raised.
 		checkPassed := true
 		deviceUnresponsive = isLinkDown(trainErr)
+		skipLog := deviceUnresponsive
 		if trainErr == nil || needFieldCheck(trainErr) {
-			switch lt.check(i) {
+			switch lt.check(ctx, i) {
 			case checkFail:
 				checkPassed = false
+			case checkNotL0:
+				checkPassed, skipLog = false, true
 			case checkUnreachable:
-				deviceUnresponsive = true
+				deviceUnresponsive, skipLog = true, true
 			}
 		}
 		if trainErr != nil || !checkPassed || deviceUnresponsive {
 			// Always logs the first failure.
-			if cfg.GetFailCount() == 0 {
+			if cfg.GetFailCount() == 0 && !skipLog {
 				lt.log()
 			}
 			failCnt := cfg.GetFailCount() + 1
@@ -1719,7 +1795,7 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 	restoreCTO()
 
 	// Snapshot cancellation once so Diagnosis and TestStepEnd cannot contradict each other.
-	canceled := ctx.Err() != nil
+	canceled = ctx.Err() != nil
 	emitDiag := true
 	// Logs at the end if no failure.
 	if ctoErr != nil {
@@ -1755,6 +1831,9 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 			lt.hwinfo, cfg.GetPassCount(), cfg.GetFailCount())
 	}
 
+	if !lt.Pass {
+		lt.clearStaleFieldPass()
+	}
 	if emitDiag {
 		stepArti = &ocppb.TestStepArtifact{
 			Artifact:   &ocppb.TestStepArtifact_Diagnosis{Diagnosis: diag},
@@ -1767,39 +1846,7 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 	}
 
 	// Restores the recorded fields.
-	lt.restore()
-
-	// Ends MeasurementSeries per checker.
-	for i, id := range lt.seriesID {
-		mSeries := &ocppb.MeasurementSeriesEnd{
-			MeasurementSeriesId: id,
-			TotalCount:          int32(lt.seriesCnt[i]),
-		}
-		stepArti = &ocppb.TestStepArtifact{
-			Artifact:   &ocppb.TestStepArtifact_MeasurementSeriesEnd{MeasurementSeriesEnd: mSeries},
-			TestStepId: lt.hwinfo,
-		}
-		outArti = &ocppb.OutputArtifact{
-			Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
-		}
-		outputArtifact(outArti)
-	}
-
-	// OCP TestStepEnd
-	stepEnd := &ocppb.TestStepEnd{
-		Status: ocppb.TestRunEnd_COMPLETE,
-	}
-	if canceled {
-		stepEnd.Status = ocppb.TestRunEnd_ERROR
-	}
-	stepArti = &ocppb.TestStepArtifact{
-		Artifact:   &ocppb.TestStepArtifact_TestStepEnd{TestStepEnd: stepEnd},
-		TestStepId: lt.hwinfo,
-	}
-	outArti = &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
-	}
-	outputArtifact(outArti)
+	lt.restore(ctx)
 }
 
 // ocpTestRunStart starts an OCP TestRun
