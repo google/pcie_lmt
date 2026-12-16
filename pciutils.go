@@ -33,12 +33,10 @@ import (
 
 // PCIe Base Specification Rev. 6.4 configuration space constants.
 const (
-	regStatus        = 0x06  // Status register (Sec. 7.5.1.1.4).
-	statusCapList    = 0x10  // Status Capabilities List bit (Sec. 7.5.1.1.4).
-	regHeaderType    = 0x0e  // Header Type register (Sec. 7.5.1.1.9).
-	headerLayoutMask = 0x7f  // Header Layout bits 6:0 (Sec. 7.5.1.1.9).
-	extCapStart      = 0x100 // First PCIe Extended Capability offset (Sec. 7.6).
-	cfgSpaceSize     = 4096  // PCIe extended config space size (Sec. 7.6).
+	regStatus        = 0x06 // Status register (Sec. 7.5.1.1.4).
+	statusCapList    = 0x10 // Status Capabilities List bit (Sec. 7.5.1.1.4).
+	regHeaderType    = 0x0e // Header Type register (Sec. 7.5.1.1.9).
+	headerLayoutMask = 0x7f // Header Layout bits 6:0 (Sec. 7.5.1.1.9).
 )
 
 // Dev is an opaque handle to a discovered PCI device.
@@ -206,7 +204,7 @@ func (d *pciDevice) closeFDLocked() {
 func ioConfig(d *pciDevice, addr int32, buf []byte, write bool) bool {
 	// Validate device, 1/2/4-byte width (before int32 narrowing), config-space bounds, and natural alignment.
 	size := len(buf)
-	if d == nil || (size != 1 && size != 2 && size != 4) || addr < 0 || addr > cfgSpaceSize-int32(size) || addr&(int32(size)-1) != 0 {
+	if d == nil || (size != 1 && size != 2 && size != 4) || addr < 0 || addr > ExtConfigSpaceSize-int32(size) || addr&(int32(size)-1) != 0 {
 		bdf := "invalid"
 		if d != nil {
 			bdf = d.info.BDFStr()
@@ -402,8 +400,8 @@ func findNormalCap(dev Dev, capID uint16) (int32, bool) {
 		return 0, false
 	}
 	// Walk dword-aligned slots in 0x40..0xfc; next == 0 exits via addr >= 0x40, and seen stops cycles.
-	var seen [extCapStart / 4]bool
-	for addr := int32(rawPtr) &^ 3; addr >= 0x40 && addr < extCapStart && !seen[addr/4]; {
+	var seen [ConfigSpaceSize / 4]bool
+	for addr := int32(rawPtr) &^ 3; addr >= 0x40 && addr < ConfigSpaceSize && !seen[addr/4]; {
 		seen[addr/4] = true
 		// Read the capability ID (low byte) and next pointer (high byte); stop if ID is 0xff.
 		hdr := ReadWord(dev, addr)
@@ -430,9 +428,9 @@ func findExtendedCap(dev Dev, capID uint16) (int32, bool) {
 	if _, ok := findNormalCap(dev, CapIDExp); !ok {
 		return 0, false
 	}
-	// Walk dword-aligned slots in 0x100..0xffc; next == 0 exits via addr >= extCapStart, and seen stops cycles.
-	var seen [cfgSpaceSize / 4]bool
-	for addr := int32(extCapStart); addr >= extCapStart && addr <= cfgSpaceSize-4 && !seen[addr/4]; {
+	// Walk dword-aligned slots in 0x100..0xffc; next == 0 exits via addr >= ExtCapStart, and seen stops cycles.
+	var seen [ExtConfigSpaceSize / 4]bool
+	for addr := int32(ExtCapStart); addr >= ExtCapStart && addr <= ExtConfigSpaceSize-4 && !seen[addr/4]; {
 		seen[addr/4] = true
 		// Read the 32-bit header (ID in bits 15:0, next offset in bits 31:20); stop on 0 or 0xffffffff.
 		hdr := ReadLong(dev, addr)

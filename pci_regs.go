@@ -29,6 +29,17 @@ const (
 	BridgeCtlBusReset = 0x0040
 )
 
+// PCI and PCI Express configuration space layout constants.
+// See PCI Express Base Specification, Rev. 6.4, Sections 7.2, 7.5.1, and 7.6.1.
+const (
+	// ConfigSpaceSize is the PCI-compatible Configuration Space size in bytes (Sections 7.2 and 7.5.1).
+	ConfigSpaceSize = 0x100
+	// ExtCapStart is the byte offset of the first PCI Express Extended Capability (Section 7.6.1).
+	ExtCapStart = 0x100
+	// ExtConfigSpaceSize is the total PCI Express Configuration Space size in bytes (Section 7.2, Figure 7-3; Section 7.6, Figure 7-42).
+	ExtConfigSpaceSize = 0x1000
+)
+
 // FindCapability capability-space selector values.
 // These are package-defined selectors passed to FindCapability, not PCIe
 // specification constants.
@@ -52,6 +63,8 @@ const (
 const (
 	// ExpFlags is the PCI Express Capabilities register offset (16-bit, Section 7.5.3.2).
 	ExpFlags = 0x02
+	// ExpFlagsVersMask selects the Capability Version field (bits 3:0) in ExpFlags.
+	ExpFlagsVersMask = 0x000f
 	// ExpFlagsTypeMask selects the Device/Port Type field (bits 7:4) in ExpFlags.
 	ExpFlagsTypeMask = 0x00f0
 	// ExpTypeEndpoint is the PCI Express Endpoint Device/Port Type value (0b0000).
@@ -97,14 +110,24 @@ const (
 	ExpSltCtl = 0x18
 	// ExpRtCtl is the Root Control register offset (16-bit, Section 7.5.3.12).
 	ExpRtCtl = 0x1c
+
+	// ExpDevCap2 is the Device Capabilities 2 register offset (32-bit, Section 7.5.3.15).
+	ExpDevCap2 = 0x24
+	// ExpDevCap2CTOMask selects the Completion Timeout Ranges Supported field (bits 3:0) in Device Capabilities 2.
+	ExpDevCap2CTOMask = 0x0000000f
+
 	// ExpDevCtl2 is the Device Control 2 register offset (16-bit, Section 7.5.3.16).
 	ExpDevCtl2 = 0x28
+	// ExpDevCtl2CTOMask selects the Completion Timeout Value field (bits 3:0) in Device Control 2.
+	ExpDevCtl2CTOMask = 0x000f
 
 	// ExpLnkCap2 is the Link Capabilities 2 register offset (32-bit, Section 7.5.3.18).
 	ExpLnkCap2 = 0x2c
 
 	// ExpLnkCtl2 is the Link Control 2 register offset (16-bit, Section 7.5.3.19).
 	ExpLnkCtl2 = 0x30
+	// ExpLnkCtl2TargetSpeedMask selects the Target Link Speed field (bits 3:0) in Link Control 2.
+	ExpLnkCtl2TargetSpeedMask = 0x000f
 	// ExpLnkCtl2SpeedDis is the Hardware Autonomous Speed Disable bit (bit 5) in Link Control 2.
 	ExpLnkCtl2SpeedDis = 0x0020
 
@@ -119,13 +142,15 @@ const (
 	ExpSltCtl2 = 0x38
 )
 
-// PCI Express Extended Capability IDs and Secondary PCI Express register definitions.
-// See PCI Express Base Specification, Rev. 6.4, Sections 7.7.3, 7.7.10, and 9.4.3.
+// PCI Express Extended Capability IDs and extended capability register definitions.
+// See PCI Express Base Specification, Rev. 6.4, Sections 7.7.3, 7.7.10, 7.9.6, and 9.4.3.
 const (
 	// ExtCapIDSRIOV is the Single Root I/O Virtualization (SR-IOV) Extended Capability ID (Section 9.4.3.1).
 	ExtCapIDSRIOV = 0x0010
 	// ExtCapIDSecPCIE is the Secondary PCI Express Extended Capability ID (Section 7.7.3.1).
 	ExtCapIDSecPCIE = 0x0019
+	// ExtCapIDDVSEC is the Designated Vendor-Specific Extended Capability (DVSEC) ID (Section 7.9.6.1).
+	ExtCapIDDVSEC = 0x0023
 	// ExtCapIDLMR is the Lane Margining at the Receiver Extended Capability ID (Section 7.7.10.1).
 	ExtCapIDLMR = 0x0027
 
@@ -133,6 +158,13 @@ const (
 	SecLnkCtl3 = 0x04
 	// SecLnkCtl3PerformEQ is the Perform Equalization bit (bit 0) in Link Control 3.
 	SecLnkCtl3PerformEQ = 0x0001
+
+	// DVSECHeader1 is the Designated Vendor-Specific Header 1 register offset within a DVSEC structure (32-bit, Section 7.9.6.2).
+	DVSECHeader1 = 0x04
+	// DVSECHeader2 is the Designated Vendor-Specific Header 2 register offset within a DVSEC structure (16-bit, Section 7.9.6.3).
+	DVSECHeader2 = 0x08
+	// DVSECMinHeaderLen is the minimum DVSEC header size in bytes before Vendor-Specific Registers (Section 7.9.6).
+	DVSECMinHeaderLen = 0x0a
 )
 
 // ExpLnkCap2Speed extracts the 7-bit Supported Link Speeds Vector (bits 7:1)

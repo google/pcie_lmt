@@ -249,8 +249,8 @@ func TestFindCapability(t *testing.T) {
 		want    int32
 		wantErr bool
 	}{
-		{name: "unknown capType 0", build: func() []byte { return newExtCfg(cfgSpaceSize) }, capID: CapIDExp, capType: 0, wantErr: true},
-		{name: "unknown capType 3", build: func() []byte { return newExtCfg(cfgSpaceSize) }, capID: CapIDExp, capType: 3, wantErr: true},
+		{name: "unknown capType 0", build: func() []byte { return newExtCfg(ExtConfigSpaceSize) }, capID: CapIDExp, capType: 0, wantErr: true},
+		{name: "unknown capType 3", build: func() []byte { return newExtCfg(ExtConfigSpaceSize) }, capID: CapIDExp, capType: 3, wantErr: true},
 		{
 			name: "status 0xffff",
 			build: func() []byte {
@@ -409,7 +409,7 @@ func TestFindCapability(t *testing.T) {
 		{
 			name: "extended gated off without CapIDExp",
 			build: func() []byte {
-				cfg := newCfg(cfgSpaceSize, statusCapList)
+				cfg := newCfg(ExtConfigSpaceSize, statusCapList)
 				cfg[RegCapPtr] = 0x40
 				putCap(cfg, 0x40, 0x01, 0)
 				putExtCap(cfg, 0x100, ExtCapIDSecPCIE, 1, 0)
@@ -417,11 +417,11 @@ func TestFindCapability(t *testing.T) {
 			},
 			capID: ExtCapIDSecPCIE, capType: CapTypeExtended, wantErr: true,
 		},
-		{name: "extended hdr 0", build: func() []byte { return newExtCfg(cfgSpaceSize) }, capID: 0, capType: CapTypeExtended, wantErr: true},
+		{name: "extended hdr 0", build: func() []byte { return newExtCfg(ExtConfigSpaceSize) }, capID: 0, capType: CapTypeExtended, wantErr: true},
 		{
 			name: "extended hdr 0xffffffff stops walk",
 			build: func() []byte {
-				cfg := newExtCfg(cfgSpaceSize)
+				cfg := newExtCfg(ExtConfigSpaceSize)
 				binary.LittleEndian.PutUint32(cfg[0x100:], 0xffffffff)
 				putExtCap(cfg, 0xffc, ExtCapIDSecPCIE, 1, 0)
 				return cfg
@@ -431,7 +431,7 @@ func TestFindCapability(t *testing.T) {
 		{
 			name: "extended null cap id 0 ver 1 matches and chains",
 			build: func() []byte {
-				cfg := newExtCfg(cfgSpaceSize)
+				cfg := newExtCfg(ExtConfigSpaceSize)
 				putExtCap(cfg, 0x100, 0, 1, 0x200)
 				putExtCap(cfg, 0x200, ExtCapIDSecPCIE, 1, 0)
 				return cfg
@@ -441,7 +441,7 @@ func TestFindCapability(t *testing.T) {
 		{
 			name: "extended last entry next 0",
 			build: func() []byte {
-				cfg := newExtCfg(cfgSpaceSize)
+				cfg := newExtCfg(ExtConfigSpaceSize)
 				putExtCap(cfg, 0x100, 0, 1, 0x200)
 				putExtCap(cfg, 0x200, ExtCapIDSecPCIE, 1, 0)
 				return cfg
@@ -451,7 +451,7 @@ func TestFindCapability(t *testing.T) {
 		{
 			name: "extended entry at 0xffc",
 			build: func() []byte {
-				cfg := newExtCfg(cfgSpaceSize)
+				cfg := newExtCfg(ExtConfigSpaceSize)
 				putExtCap(cfg, 0x100, ExtCapIDSRIOV, 1, 0xffc)
 				putExtCap(cfg, 0xffc, ExtCapIDLMR, 1, 0)
 				return cfg
@@ -461,7 +461,7 @@ func TestFindCapability(t *testing.T) {
 		{
 			name: "extended corrupt next below 0x100",
 			build: func() []byte {
-				cfg := newExtCfg(cfgSpaceSize)
+				cfg := newExtCfg(ExtConfigSpaceSize)
 				putExtCap(cfg, 0x80, ExtCapIDSecPCIE, 1, 0)
 				putExtCap(cfg, 0x100, ExtCapIDSRIOV, 1, 0x80)
 				return cfg
@@ -472,7 +472,7 @@ func TestFindCapability(t *testing.T) {
 		{
 			name: "extended cycle terminates",
 			build: func() []byte {
-				cfg := newExtCfg(cfgSpaceSize)
+				cfg := newExtCfg(ExtConfigSpaceSize)
 				putExtCap(cfg, 0x100, ExtCapIDSRIOV, 1, 0x200)
 				putExtCap(cfg, 0x200, ExtCapIDLMR, 1, 0x100)
 				return cfg
@@ -546,7 +546,7 @@ func TestScanDevices(t *testing.T) {
 func TestConfigReadWrite(t *testing.T) {
 	defer Cleanup()
 	root := t.TempDir()
-	dev := makeFakeDev(t, root, "0000:15:00.0", "0x1ae0\n", "0x0075\n", make([]byte, cfgSpaceSize))
+	dev := makeFakeDev(t, root, "0000:15:00.0", "0x1ae0\n", "0x0075\n", make([]byte, ExtConfigSpaceSize))
 	WriteByte(dev, 0x01, 0xab)
 	WriteWord(dev, 0x02, 0x1234)
 	WriteLong(dev, 0xffc, 0xdeadbeef)
@@ -556,13 +556,13 @@ func TestConfigReadWrite(t *testing.T) {
 	}
 	WriteByte(Dev{}, 0x01, 0x55)
 	WriteWord(dev, 0x01, 0x5555)
-	WriteLong(dev, cfgSpaceSize, 0x55555555)
+	WriteLong(dev, ExtConfigSpaceSize, 0x55555555)
 	if ReadByte(dev, 0x01) != 0xab || ReadWord(dev, 0x02) != 0x1234 || ReadLong(dev, 0xffc) != 0xdeadbeef {
 		t.Errorf("invalid/unaligned/OOB writes mutated config space")
 	}
 	shortDev := makeFakeDev(t, root, "0000:15:01.0", "0x1ae0\n", "0x0075\n", make([]byte, 256))
 	if ReadByte(Dev{}, 0) != 0xff || ReadByte(dev, -1) != 0xff || ReadWord(dev, 0x01) != 0xffff ||
-		ReadLong(dev, 0x02) != 0xffffffff || ReadLong(dev, cfgSpaceSize) != 0xffffffff || ReadLong(shortDev, extCapStart) != 0xffffffff {
+		ReadLong(dev, 0x02) != 0xffffffff || ReadLong(dev, ExtConfigSpaceSize) != 0xffffffff || ReadLong(shortDev, ExtCapStart) != 0xffffffff {
 		t.Errorf("invalid/unaligned/negative/OOB/short reads did not return all-ones")
 	}
 	partialDev := makeFakeDev(t, root, "0000:15:03.0", "0x1ae0\n", "0x0075\n", make([]byte, 258))
@@ -578,11 +578,11 @@ func TestConfigReadWrite(t *testing.T) {
 		{"unaligned word", dev.d, 0x01, 2, false},
 		{"unaligned long", dev.d, 0x02, 4, false},
 		{"negative addr", dev.d, -1, 1, false},
-		{"OOB cfgSpaceSize", dev.d, cfgSpaceSize, 4, false},
+		{"OOB ExtConfigSpaceSize", dev.d, ExtConfigSpaceSize, 4, false},
 		{"max 0xfff 1B", dev.d, 0xfff, 1, true},
 		{"max 0xffe 2B", dev.d, 0xffe, 2, true},
-		{"EOF at 0x100 on 256B", shortDev.d, extCapStart, 4, false},
-		{"partial 4B at 0x100 on 258B", partialDev.d, extCapStart, 4, false},
+		{"EOF at 0x100 on 256B", shortDev.d, ExtCapStart, 4, false},
+		{"partial 4B at 0x100 on 258B", partialDev.d, ExtCapStart, 4, false},
 		{"missing config ENOENT", missingDev.d, 0, 1, false},
 	} {
 		if got := readConfig(tc.d, tc.addr, make([]byte, tc.size)); got != tc.want {
@@ -614,7 +614,7 @@ func TestIOConfigWidthsPromotionAndCloseFD(t *testing.T) {
 	Cleanup()
 	defer Cleanup()
 	root := t.TempDir()
-	dev := makeFakeDev(t, root, "0000:15:05.0", "0x1ae0\n", "0x0075\n", make([]byte, cfgSpaceSize)).d
+	dev := makeFakeDev(t, root, "0000:15:05.0", "0x1ae0\n", "0x0075\n", make([]byte, ExtConfigSpaceSize)).d
 	for _, tc := range []struct {
 		name string
 		addr int32
@@ -624,7 +624,7 @@ func TestIOConfigWidthsPromotionAndCloseFD(t *testing.T) {
 		{"len=3 at 1", 1, 3},
 		{"len=8 at 0", 0, 8},
 		{"negative addr", -1, 1},
-		{"OOB cfgSpaceSize", cfgSpaceSize, 4},
+		{"OOB ExtConfigSpaceSize", ExtConfigSpaceSize, 4},
 	} {
 		for _, write := range []bool{false, true} {
 			if ioConfig(dev, tc.addr, make([]byte, tc.size), write) || dev.fd != -1 {
@@ -792,7 +792,7 @@ func TestSysfsHelpers(t *testing.T) {
 
 func TestConcurrentIOAndCleanup(t *testing.T) {
 	defer Cleanup()
-	dev := makeFakeDev(t, t.TempDir(), "0000:15:00.0", "0x1ae0\n", "0x0075\n", make([]byte, cfgSpaceSize))
+	dev := makeFakeDev(t, t.TempDir(), "0000:15:00.0", "0x1ae0\n", "0x0075\n", make([]byte, ExtConfigSpaceSize))
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
