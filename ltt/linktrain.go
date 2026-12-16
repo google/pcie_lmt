@@ -54,13 +54,14 @@ const (
 
 	// defaultSpeedStepTimeout is the default time for an M_SPEED_STEP step to reach its speed.
 	defaultSpeedStepTimeout time.Duration = 100 * time.Millisecond
+	// defaultSpeedStepEQTimeout is the default per-step timeout for M_SPEED_STEP when perform_eq
+	// is enabled, leaving headroom for PCIe Link Equalization.
+	defaultSpeedStepEQTimeout time.Duration = 500 * time.Millisecond
 
 	// Target Link Speed related constants for M_SPEED_STEP.
 
-	// lnkctl2TargetSpeedMask is the Target Link Speed field in the Link Control 2 Register.
-	//
-	// See PCIe Spec 6.4 Ch. 7.5.3.19 Link Control 2 Register.
-	lnkctl2TargetSpeedMask = uint16(0x000f)
+	// minEQSpeed is the lowest Target Link Speed (8.0 GT/s) that supports Link Equalization.
+	minEQSpeed = uint16(3)
 
 	// PCIe extended capability traversal constants.
 
@@ -182,13 +183,13 @@ func (lt *Linktest) retrainWithEQ() error {
 func (lt *Linktest) retrainLink(withEQ bool) error {
 	dsp := lt.Dsp
 
-	if withEQ && lt.dspSecPCIeCapOffset == 0 {
-		off, err := pciFindCapability(dsp, pci.ExtCapIDSecPCIE, pci.CapTypeExtended)
+	var secOffset int32
+	if withEQ {
+		var err error
+		secOffset, err = lt.secPCIeCapOffset()
 		if err != nil {
-			log.Errorf("BDF:[%s]: failed to find Secondary PCIe Extended Cap: %v", dsp.BDFString(), err)
-			return &TrainError{Code: ErrSecPCIeExtCapNotFound, Message: err.Error()}
+			return err
 		}
-		lt.dspSecPCIeCapOffset = off
 	}
 
 	if err := lt.pollNotTraining(); err != nil {
@@ -204,7 +205,7 @@ func (lt *Linktest) retrainLink(withEQ bool) error {
 	defer cleanup()
 
 	if withEQ {
-		lnkctl3Addr := lt.dspSecPCIeCapOffset + pci.SecLnkCtl3
+		lnkctl3Addr := secOffset + pci.SecLnkCtl3
 		lnkctl3Val := pciReadWord(dsp, lnkctl3Addr)
 		pciWriteWord(dsp, lnkctl3Addr, lnkctl3Val|pci.SecLnkCtl3PerformEQ)
 		log.V(2).Infof("BDF:[%s]: Set Perform Equalization bit (addr 0x%x, val 0x%x)",
@@ -389,14 +390,91 @@ func (lt *Linktest) reenable() error {
 	return lnkUpErr
 }
 
+// secPCIeCapOffset returns the config-space offset of the DSP's Secondary PCIe Extended Capability
+// (0x0019), caching the first successful lookup in lt.dspSecPCIeCapOffset, or
+// ErrSecPCIeExtCapNotFound if absent.
+func (lt *Linktest) secPCIeCapOffset() (int32, error) {
+	if lt.dspSecPCIeCapOffset != 0 {
+		return lt.dspSecPCIeCapOffset, nil
+	}
+	offset, err := pciFindCapability(lt.Dsp, pci.ExtCapIDSecPCIE, pci.CapTypeExtended)
+	if err != nil {
+		log.Errorf("BDF:[%s]: failed to find Secondary PCIe Extended Cap: %v", lt.Dsp.BDFString(), err)
+		return 0, &TrainError{Code: ErrSecPCIeExtCapNotFound, Message: err.Error()}
+	}
+	lt.dspSecPCIeCapOffset = offset
+	return offset, nil
+}
+
+// eqControl holds the DSP Link Control 3 Register address and entry value when M_SPEED_STEP drives
+// Perform Equalization. A zero lnkctl3Addr means EQ control is inactive for the iteration.
+type eqControl struct {
+	lnkctl3Addr int32
+	orig        uint16
+}
+
+func isUnreachableWord(val uint16) bool {
+	return isUnreachableRead(pb.LinkTrain_PciConfigField_UINT16, uint32(val))
+}
+
+func (lt *Linktest) initEQControl() (eqControl, error) {
+	secOffset, err := lt.secPCIeCapOffset()
+	if err != nil {
+		return eqControl{}, err
+	}
+	addr := secOffset + pci.SecLnkCtl3
+	orig := pciReadWord(lt.Dsp, addr)
+	if isUnreachableWord(orig) {
+		return eqControl{}, &TrainError{
+			Code:    ErrLinkDown,
+			Message: fmt.Sprintf("DSP Link Control 3 at 0x%x read 0x%04x", addr, orig),
+		}
+	}
+	if orig&pci.SecLnkCtl3PerformEQ != 0 {
+		log.Warningf("BDF:[%s]: Perform Equalization is already set on entry (addr 0x%x, val 0x%04x)",
+			lt.Cfg.GetUspBdf(), addr, orig)
+	}
+	return eqControl{lnkctl3Addr: addr, orig: orig}, nil
+}
+
+func (lt *Linktest) writePerformEQ(addr int32, enable bool) error {
+	cur := pciReadWord(lt.Dsp, addr)
+	if isUnreachableWord(cur) {
+		return &TrainError{
+			Code:    ErrLinkDown,
+			Message: fmt.Sprintf("DSP Link Control 3 at 0x%x read 0x%04x", addr, cur),
+		}
+	}
+	if enable {
+		pciWriteWord(lt.Dsp, addr, cur|pci.SecLnkCtl3PerformEQ)
+	} else if cur&pci.SecLnkCtl3PerformEQ != 0 {
+		pciWriteWord(lt.Dsp, addr, cur&^pci.SecLnkCtl3PerformEQ)
+	}
+	return nil
+}
+
+func (lt *Linktest) restorePerformEQ(eq eqControl) {
+	cur := pciReadWord(lt.Dsp, eq.lnkctl3Addr)
+	if isUnreachableWord(cur) {
+		return
+	}
+	want := (cur &^ pci.SecLnkCtl3PerformEQ) | (eq.orig & pci.SecLnkCtl3PerformEQ)
+	if cur != want {
+		pciWriteWord(lt.Dsp, eq.lnkctl3Addr, want)
+	}
+}
+
 // speedStep steps the link through the Target Link Speeds in lt.Cfg.GetSpeedStep().GetSpeeds().
 // For each step it writes the Target Link Speed in the DSP's Link Control 2 Register, sets Retrain
-// Link, and polls until the link is back in L0 at that speed. A speed change goes through Recovery
-// with the Data Link Layer up, so only the DSP is written: the endpoint is not reset and needs no
-// recovery.
+// Link, and polls until the link is back in L0 at that speed. When perform_eq is unset or true and
+// at least one supported step is >= minEQSpeed, it also sets Perform Equalization before steps >=
+// minEQSpeed and clears it before steps < minEQSpeed and before any restore retrain. A speed change
+// goes through Recovery with the Data Link Layer up, so only the DSP is written: the endpoint is
+// not reset and needs no recovery.
 //
-// On return, including on error, the DSP's original Link Control 2 Register value is restored, and
-// the link is retrained back to its starting speed if it is not already there.
+// On return, including on error, the DSP's original Link Control 2 Register value (and original
+// Perform Equalization bit in Link Control 3, when managed) is restored, and the link is retrained
+// back to its starting speed if it is not already there.
 func (lt *Linktest) speedStep() (err error) {
 	if err := lt.pollNotTraining(); err != nil {
 		return err
@@ -411,15 +489,22 @@ func (lt *Linktest) speedStep() (err error) {
 	if err != nil {
 		return err
 	}
+	var eq eqControl
+	if speedStepPerformEQ(lt.Cfg.GetSpeedStep()) && slices.ContainsFunc(steps, func(s uint16) bool { return s >= minEQSpeed }) {
+		eq, err = lt.initEQControl()
+		if err != nil {
+			return err
+		}
+	}
 
 	defer func() {
-		if restoreErr := lt.restoreTargetSpeed(origLnkctl2, startSpeed, isLinkDown(err)); restoreErr != nil {
+		if restoreErr := lt.restoreTargetSpeed(origLnkctl2, startSpeed, eq, isLinkDown(err)); restoreErr != nil {
 			err = errors.Join(err, restoreErr)
 		}
 	}()
 
 	for _, step := range steps {
-		if err := lt.retrainToSpeed(step); err != nil {
+		if err := lt.retrainToSpeed(step, eq); err != nil {
 			return err
 		}
 	}
@@ -475,32 +560,49 @@ func (lt *Linktest) setRetrainLink(lnkctl, clear uint16) {
 	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl, (lnkctl&^clear)|pci.ExpLnkCtlRetrain)
 }
 
-// retrainToSpeed sets the DSP's Target Link Speed to speed, sets Retrain Link, and polls until both
-// ends of the link are in L0 at speed, within lt.speedStepTimeout.
-func (lt *Linktest) retrainToSpeed(speed uint16) error {
+// retrainToSpeed sets the DSP's Target Link Speed to speed, updates Perform Equalization when eq
+// is active, sets Retrain Link, and polls until both ends of the link are in L0 at speed, within
+// lt.speedStepTimeout.
+func (lt *Linktest) retrainToSpeed(speed uint16, eq eqControl) error {
 	if err := lt.pollNotTraining(); err != nil {
 		return err
 	}
 	lnkctl2Addr := lt.dspPCIeCapOffset + pci.ExpLnkCtl2
 	lnkctl2 := pciReadWord(lt.Dsp, lnkctl2Addr)
-	pciWriteWord(lt.Dsp, lnkctl2Addr, (lnkctl2&^lnkctl2TargetSpeedMask)|speed)
+	pciWriteWord(lt.Dsp, lnkctl2Addr, (lnkctl2&^pci.ExpLnkCtl2TargetSpeedMask)|speed)
+	if eq.lnkctl3Addr != 0 {
+		if err := lt.writePerformEQ(eq.lnkctl3Addr, speed >= minEQSpeed); err != nil {
+			return err
+		}
+	}
 
 	lnkctl := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl)
 	start := time.Now()
 	lt.setRetrainLink(lnkctl, 0)
 	err := lt.pollLinkSpeed(speed, false, lt.speedStepTimeout)
 	log.V(1).Infof("BDF:[%s]: Speed step to 0x%x took %v (err: %v)", lt.Cfg.GetUspBdf(), speed, time.Since(start), err)
+	if err == nil && eq.lnkctl3Addr != 0 && speed >= minEQSpeed && bool(log.V(1)) {
+		if cur := pciReadWord(lt.Dsp, eq.lnkctl3Addr); !isUnreachableWord(cur) && cur&pci.SecLnkCtl3PerformEQ != 0 {
+			log.Infof("BDF:[%s]: Perform Equalization remained set after speed step to 0x%x (addr 0x%x, val 0x%04x)",
+				lt.Cfg.GetUspBdf(), speed, eq.lnkctl3Addr, cur)
+		}
+	}
 	return err
 }
 
 // restoreTargetSpeed writes origLnkctl2 back to the DSP's Link Control 2 Register. If the link is
 // then not at startSpeed, e.g. because a speed step failed, it retrains the link and polls until
-// it is back at or above startSpeed.
+// it is back at or above startSpeed. When eq is active, it clears Perform Equalization after
+// pollNotTraining and before any restore retrain, and restores the original Perform Equalization
+// bit on exit (preserving unrelated bits and skipping unreachable all-ones reads).
 //
 // It does not retrain if the link is down, as known from linkDown or from the USP's Link Status
 // reading all ones, because there is nothing to retrain and polling would only wait for the full
 // timeout.
-func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, linkDown bool) error {
+func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, eq eqControl, linkDown bool) error {
+	if eq.lnkctl3Addr != 0 {
+		defer lt.restorePerformEQ(eq)
+	}
 	pciWriteWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl2, origLnkctl2)
 	if linkDown {
 		return nil
@@ -517,6 +619,11 @@ func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, linkDown 
 	}
 	log.Warningf("BDF:[%s]: Link speed is 0x%x after the speed steps, retraining back to 0x%x",
 		lt.Cfg.GetUspBdf(), lt.dspLinkSpeed(), startSpeed)
+	if eq.lnkctl3Addr != 0 {
+		if err := lt.writePerformEQ(eq.lnkctl3Addr, false); err != nil {
+			return fmt.Errorf("failed to restore the link speed: %w", err)
+		}
+	}
 	lt.setRetrainLink(pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkCtl), 0)
 	if err := lt.pollLinkSpeed(startSpeed, true, lt.linkUpTimeout); err != nil {
 		return fmt.Errorf("failed to restore the link speed: %w", err)
@@ -841,10 +948,20 @@ func validateSpeedSteps(cfg *pb.LinkTrain) error {
 	return nil
 }
 
-// speedStepTimeout returns the M_SPEED_STEP per-step timeout of cfg, or the default if unset.
+// speedStepPerformEQ reports whether M_SPEED_STEP requests Link Equalization (true when unset).
+func speedStepPerformEQ(cfg *pb.LinkTrain_SpeedStepConfig) bool {
+	return cfg == nil || cfg.PerformEq == nil || cfg.GetPerformEq()
+}
+
+// speedStepTimeout returns the M_SPEED_STEP per-step timeout of cfg, or the default for its
+// perform_eq setting if unset or zero.
 func speedStepTimeout(cfg *pb.LinkTrain) time.Duration {
-	if ms := cfg.GetSpeedStep().GetTimeoutMs(); ms > 0 {
+	sc := cfg.GetSpeedStep()
+	if ms := sc.GetTimeoutMs(); ms > 0 {
 		return time.Duration(ms) * time.Millisecond
+	}
+	if speedStepPerformEQ(sc) {
+		return defaultSpeedStepEQTimeout
 	}
 	return defaultSpeedStepTimeout
 }

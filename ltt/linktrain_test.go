@@ -2213,14 +2213,17 @@ func TestLinkDownSkipsFieldCheck(t *testing.T) {
 // stepped by speedStep. Each Retrain Link write makes the DSP report `stale` reads of the old state,
 // then `training` reads with Link Training set, then L0 at the new speed.
 type fakeSpeedStepLink struct {
-	lnkctl     uint16
-	lnkctl2    uint16
-	dspLnkCap2 uint32
-	uspLnkCap2 uint32
-	dspLnkCap  uint32
-	uspLnkCap  uint32
-	stale      int
-	training   int
+	lnkctl       uint16
+	lnkctl2      uint16
+	secCapOffset int32  // Non-zero exposes Secondary PCIe Extended Capability (0x0019).
+	lnkctl3      uint16 // Link Control 3 Register at secCapOffset + 0x04.
+	autoClearEQ  bool   // Clears bit 0 of lnkctl3 on retrain when target >= 3.
+	dspLnkCap2   uint32
+	uspLnkCap2   uint32
+	dspLnkCap    uint32
+	uspLnkCap    uint32
+	stale        int
+	training     int
 	// refuse lists Target Link Speeds that the link fails to reach: a retrain leaves the speed as is.
 	refuse     map[uint16]bool
 	uspAllOnes bool
@@ -2233,23 +2236,38 @@ type fakeSpeedStepLink struct {
 	queue      []uint16 // DSP Link Status values to return before reaching speed.
 	lastDspSta uint16
 
-	tlsWrites     []uint16 // Values written to the DSP's Link Control 2 Register.
-	retrains      int
-	otherWrites   []int32 // Addresses of any other writes.
-	uspMidRetrain int     // USP Link Status reads while the last DSP read showed Link Training.
+	tlsWrites         []uint16 // Values written to the DSP's Link Control 2 Register.
+	lnkctl3Writes     []uint16 // Values written to the DSP's Link Control 3 Register.
+	retrainEQ         []bool   // Perform Equalization bit observed on each Retrain Link write.
+	retrains          int
+	secCapLookups     int
+	otherWrites       []int32 // Addresses of any other writes.
+	uspMidRetrain     int     // USP Link Status reads while the last DSP read showed Link Training.
+	lnkctl3MidRetrain int     // Link Control 3 writes while the last DSP read showed Link Training.
 }
 
 const (
 	fakeDspCap = int32(0x80)
 	fakeUspCap = int32(0x40)
+	fakeSecCap = int32(0x180)
 )
 
 func (f *fakeSpeedStepLink) install(t *testing.T) {
 	t.Helper()
-	origReadWord, origReadLong, origWriteWord := pciReadWord, pciReadLong, pciWriteWord
+	origReadWord, origReadLong, origWriteWord, origFindCap := pciReadWord, pciReadLong, pciWriteWord, pciFindCapability
 	t.Cleanup(func() {
-		pciReadWord, pciReadLong, pciWriteWord = origReadWord, origReadLong, origWriteWord
+		pciReadWord, pciReadLong, pciWriteWord, pciFindCapability = origReadWord, origReadLong, origWriteWord, origFindCap
 	})
+	pciFindCapability = func(_ pci.Dev, capID uint16, capType uint32) (int32, error) {
+		if capID == pci.ExtCapIDSecPCIE && capType == pci.CapTypeExtended {
+			f.secCapLookups++
+			if f.secCapOffset != 0 {
+				return f.secCapOffset, nil
+			}
+			return 0, errors.New("not found")
+		}
+		return 0, fmt.Errorf("unexpected cap lookup 0x%x (type %d)", capID, capType)
+	}
 	pciReadLong = func(_ pci.Dev, addr int32) uint32 {
 		switch addr {
 		case fakeDspCap + pci.ExpLnkCap2:
@@ -2269,6 +2287,10 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			return f.lnkctl
 		case fakeDspCap + pci.ExpLnkCtl2:
 			return f.lnkctl2
+		case f.secCapOffset + pci.SecLnkCtl3:
+			if f.secCapOffset != 0 {
+				return f.lnkctl3
+			}
 		case fakeDspCap + pci.ExpLnkSta:
 			if f.down {
 				f.lastDspSta = 0
@@ -2295,6 +2317,16 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 		case fakeDspCap + pci.ExpLnkCtl2:
 			f.lnkctl2 = val
 			f.tlsWrites = append(f.tlsWrites, val)
+		case f.secCapOffset + pci.SecLnkCtl3:
+			if f.secCapOffset == 0 {
+				f.otherWrites = append(f.otherWrites, addr)
+				return
+			}
+			if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
+				f.lnkctl3MidRetrain++
+			}
+			f.lnkctl3 = val
+			f.lnkctl3Writes = append(f.lnkctl3Writes, val)
 		case fakeDspCap + pci.ExpLnkCtl:
 			if val&pci.ExpLnkCtlRetrain == 0 {
 				f.otherWrites = append(f.otherWrites, addr)
@@ -2302,6 +2334,7 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			}
 			f.lnkctl = val &^ pci.ExpLnkCtlRetrain
 			f.retrains++
+			f.retrainEQ = append(f.retrainEQ, f.lnkctl3&pci.SecLnkCtl3PerformEQ != 0)
 			if f.dropOnRetrain {
 				f.down = true
 			}
@@ -2312,7 +2345,11 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			for i := 0; i < f.training; i++ {
 				f.queue = append(f.queue, old|pci.ExpLnkStaTrain)
 			}
-			if tls := f.lnkctl2 & 0xf; !f.refuse[tls] {
+			tls := f.lnkctl2 & pci.ExpLnkCtl2TargetSpeedMask
+			if f.autoClearEQ && tls >= 3 {
+				f.lnkctl3 &^= pci.SecLnkCtl3PerformEQ
+			}
+			if !f.refuse[tls] {
 				f.speed = tls
 			}
 		default:
@@ -2335,7 +2372,7 @@ func newSpeedStepLinktest(steps ...int32) *Linktest {
 			UspBdf:    proto.String("0000:02:00.0"),
 			DspBdf:    proto.String("0000:01:01.0"),
 			Method:    pb.LinkTrain_M_SPEED_STEP,
-			SpeedStep: &pb.LinkTrain_SpeedStepConfig{Speeds: steps},
+			SpeedStep: &pb.LinkTrain_SpeedStepConfig{Speeds: steps, PerformEq: proto.Bool(false)},
 		},
 	}
 }
@@ -2377,8 +2414,9 @@ func TestSpeedStep(t *testing.T) {
 		if f.retrains != 4 {
 			t.Errorf("speedStep() issued %d retrains, want 4 (one per step, none to restore)", f.retrains)
 		}
-		if len(f.otherWrites) != 0 {
-			t.Errorf("speedStep() wrote other registers at %#x, want only DSP Link Control and Link Control 2", f.otherWrites)
+		if len(f.otherWrites) != 0 || f.secCapLookups != 0 {
+			t.Errorf("speedStep() wrote other=%#x, secCapLookups=%d, want only DSP LnkCtl/LnkCtl2 and no 0x0019 lookup",
+				f.otherWrites, f.secCapLookups)
 		}
 		if f.uspMidRetrain != 0 {
 			t.Errorf("speedStep() read USP Link Status %d times while the DSP was in training, want 0", f.uspMidRetrain)
@@ -2703,6 +2741,246 @@ func TestSpeedStep(t *testing.T) {
 	}
 }
 
+func TestSpeedStepPerformEQ(t *testing.T) {
+	newEQLink := func(t *testing.T, orig uint16, autoClear bool) *fakeSpeedStepLink {
+		t.Helper()
+		f := newGen5FakeLink(t)
+		f.secCapOffset = fakeSecCap
+		f.lnkctl3 = orig
+		f.autoClearEQ = autoClear
+		return f
+	}
+	newEQLT := func(performEQ *bool, steps ...int32) *Linktest {
+		lt := newSpeedStepLinktest(steps...)
+		lt.Cfg.SpeedStep.PerformEq = performEQ
+		return lt
+	}
+
+	seqCases := []struct {
+		name            string
+		performEQ       *bool
+		steps           []int32
+		autoClear       bool
+		wantRetrainEQ   []bool
+		wantLnkCtl3W    []uint16
+		wantFinalLnkCtl uint16
+	}{
+		{
+			name:            "unset defaults to true",
+			performEQ:       nil,
+			steps:           []int32{1, 3, 4, 5},
+			autoClear:       true,
+			wantRetrainEQ:   []bool{false, true, true, true},
+			wantLnkCtl3W:    []uint16{0x0003, 0x0003, 0x0003},
+			wantFinalLnkCtl: 0x0002,
+		},
+		{
+			name:            "1-3-4-5 with perform_eq true preserves bit 1",
+			performEQ:       proto.Bool(true),
+			steps:           []int32{1, 3, 4, 5},
+			autoClear:       true,
+			wantRetrainEQ:   []bool{false, true, true, true},
+			wantLnkCtl3W:    []uint16{0x0003, 0x0003, 0x0003},
+			wantFinalLnkCtl: 0x0002,
+		},
+		{
+			name:            "3-4-5 sets EQ on downshift and upshifts",
+			performEQ:       proto.Bool(true),
+			steps:           []int32{3, 4, 5},
+			autoClear:       true,
+			wantRetrainEQ:   []bool{true, true, true},
+			wantLnkCtl3W:    []uint16{0x0003, 0x0003, 0x0003},
+			wantFinalLnkCtl: 0x0002,
+		},
+		{
+			name:            "3-1-5 clears sticky bit 0 before < 3 and restores on exit",
+			performEQ:       proto.Bool(true),
+			steps:           []int32{3, 1, 5},
+			autoClear:       false,
+			wantRetrainEQ:   []bool{true, false, true},
+			wantLnkCtl3W:    []uint16{0x0003, 0x0002, 0x0003, 0x0002},
+			wantFinalLnkCtl: 0x0002,
+		},
+	}
+	for _, tc := range seqCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEQLink(t, 0x0002, tc.autoClear)
+			if err := newEQLT(tc.performEQ, tc.steps...).speedStep(); err != nil {
+				t.Fatalf("speedStep() unexpected error: %v", err)
+			}
+			if f.secCapLookups != 1 {
+				t.Errorf("secCapLookups = %d, want 1", f.secCapLookups)
+			}
+			if !slices.Equal(f.retrainEQ, tc.wantRetrainEQ) {
+				t.Errorf("retrainEQ = %v, want %v", f.retrainEQ, tc.wantRetrainEQ)
+			}
+			if !slices.Equal(f.lnkctl3Writes, tc.wantLnkCtl3W) {
+				t.Errorf("lnkctl3Writes = %#04x, want %#04x", f.lnkctl3Writes, tc.wantLnkCtl3W)
+			}
+			if f.lnkctl3 != tc.wantFinalLnkCtl {
+				t.Errorf("final lnkctl3 = %#04x, want %#04x", f.lnkctl3, tc.wantFinalLnkCtl)
+			}
+		})
+	}
+
+	t.Run("reuses cached 0x0019 offset across speedStep iterations", func(t *testing.T) {
+		f := newEQLink(t, 0x0002, true)
+		lt := newEQLT(proto.Bool(true), 1, 3, 5)
+		for i := range 2 {
+			if err := lt.speedStep(); err != nil {
+				t.Fatalf("speedStep() iter %d unexpected error: %v", i, err)
+			}
+		}
+		if f.secCapLookups != 1 {
+			t.Errorf("secCapLookups = %d after 2 iterations, want 1", f.secCapLookups)
+		}
+	})
+
+	t.Run("skips 0x0019 lookup when post-SLSV steps are all < 3", func(t *testing.T) {
+		f := newGen5FakeLink(t)
+		f.speed, f.dspLnkCap2, f.uspLnkCap2 = 2, 0x06, 0x06
+		if err := newEQLT(proto.Bool(true), 1, 3).speedStep(); err != nil {
+			t.Fatalf("speedStep() unexpected error: %v", err)
+		}
+		if f.secCapLookups != 0 {
+			t.Errorf("secCapLookups = %d, want 0", f.secCapLookups)
+		}
+	})
+
+	t.Run("missing 0x0019 fails fast with zero writes", func(t *testing.T) {
+		f := newGen5FakeLink(t)
+		err := newEQLT(proto.Bool(true), 1, 3, 4, 5).speedStep()
+		if !errors.Is(err, &TrainError{Code: ErrSecPCIeExtCapNotFound}) {
+			t.Fatalf("speedStep() error = %v, want ErrSecPCIeExtCapNotFound", err)
+		}
+		if len(f.tlsWrites) != 0 || f.retrains != 0 || len(f.lnkctl3Writes) != 0 || len(f.otherWrites) != 0 {
+			t.Errorf("wrote config space (tls=%#04x retrains=%d lnkctl3=%#04x other=%#x), want none",
+				f.tlsWrites, f.retrains, f.lnkctl3Writes, f.otherWrites)
+		}
+	})
+
+	t.Run("pre-existing bit 0 cleared after pollNotTraining before restore retrain and restored on exit", func(t *testing.T) {
+		f := newEQLink(t, 0x0003, false)
+		f.refuse = map[uint16]bool{4: true}
+		origReadWord := pciReadWord
+		trainPolls := 0
+		pciReadWord = func(dev pci.Dev, addr int32) uint16 {
+			if addr == fakeDspCap+pci.ExpLnkSta && f.retrains == 2 && f.lnkctl2 == 0x0025 && trainPolls < 2 {
+				trainPolls++
+				f.lastDspSta = pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 3
+				return f.lastDspSta
+			}
+			return origReadWord(dev, addr)
+		}
+		if err := newEQLT(proto.Bool(true), 3, 4, 5).speedStep(); err == nil {
+			t.Fatal("speedStep() = nil, want error on refused Gen4")
+		}
+		if trainPolls != 2 {
+			t.Errorf("trainPolls = %d, want 2", trainPolls)
+		}
+		if f.lnkctl3MidRetrain != 0 {
+			t.Errorf("lnkctl3MidRetrain = %d, want 0 (must clear after pollNotTraining)", f.lnkctl3MidRetrain)
+		}
+		if want := []bool{true, true, false}; !slices.Equal(f.retrainEQ, want) {
+			t.Errorf("retrainEQ = %v, want %v", f.retrainEQ, want)
+		}
+		if want := []uint16{0x0003, 0x0003, 0x0002, 0x0003}; !slices.Equal(f.lnkctl3Writes, want) {
+			t.Errorf("lnkctl3Writes = %#04x, want %#04x", f.lnkctl3Writes, want)
+		}
+		if f.lnkctl3 != 0x0003 {
+			t.Errorf("final lnkctl3 = %#04x, want 0x0003", f.lnkctl3)
+		}
+	})
+
+	t.Run("origLnkctl3 0xffff fails with no writes", func(t *testing.T) {
+		f := newEQLink(t, 0xffff, false)
+		err := newEQLT(proto.Bool(true), 3, 4, 5).speedStep()
+		if !isLinkDown(err) {
+			t.Fatalf("speedStep() error = %v, want ErrLinkDown", err)
+		}
+		if len(f.tlsWrites) != 0 || f.retrains != 0 || len(f.lnkctl3Writes) != 0 || len(f.otherWrites) != 0 {
+			t.Errorf("wrote config space (tls=%#04x retrains=%d lnkctl3=%#04x other=%#x), want none",
+				f.tlsWrites, f.retrains, f.lnkctl3Writes, f.otherWrites)
+		}
+	})
+
+	t.Run("ErrLinkDown restores original bit 0 and preserves unrelated bits", func(t *testing.T) {
+		f := newEQLink(t, 0x0002, false)
+		f.dropOnRetrain = true
+		origWriteWord := pciWriteWord
+		pciWriteWord = func(dev pci.Dev, addr int32, val uint16) {
+			origWriteWord(dev, addr, val)
+			if addr == fakeDspCap+pci.ExpLnkCtl && f.retrains == 1 {
+				f.lnkctl3 |= 0x0100 // Unrelated bit flipped mid-run must be preserved on restore.
+			}
+		}
+		err := newEQLT(proto.Bool(true), 3, 5).speedStep()
+		if !isLinkDown(err) {
+			t.Fatalf("speedStep() error = %v, want ErrLinkDown", err)
+		}
+		if f.retrains != 1 {
+			t.Errorf("retrains = %d, want 1", f.retrains)
+		}
+		if f.lnkctl3 != 0x0102 {
+			t.Errorf("final lnkctl3 = %#04x, want 0x0102", f.lnkctl3)
+		}
+	})
+
+	t.Run("skips restore write when lnkctl3 becomes 0xffff mid-run", func(t *testing.T) {
+		f := newEQLink(t, 0x0002, false)
+		f.dropOnRetrain = true
+		origWriteWord := pciWriteWord
+		pciWriteWord = func(dev pci.Dev, addr int32, val uint16) {
+			origWriteWord(dev, addr, val)
+			if addr == fakeDspCap+pci.ExpLnkCtl && f.retrains == 1 {
+				f.lnkctl3 = 0xffff
+			}
+		}
+		if err := newEQLT(proto.Bool(true), 3, 5).speedStep(); !isLinkDown(err) {
+			t.Fatalf("speedStep() error = %v, want ErrLinkDown", err)
+		}
+		if want := []uint16{0x0003}; !slices.Equal(f.lnkctl3Writes, want) {
+			t.Errorf("lnkctl3Writes = %#04x, want %#04x (no write on 0xffff)", f.lnkctl3Writes, want)
+		}
+	})
+
+	t.Run("lnkctl3 0xffff before step retrain returns ErrLinkDown without retraining", func(t *testing.T) {
+		f := newEQLink(t, 0x0002, false)
+		origWriteWord := pciWriteWord
+		pciWriteWord = func(dev pci.Dev, addr int32, val uint16) {
+			origWriteWord(dev, addr, val)
+			if addr == fakeDspCap+pci.ExpLnkCtl2 && val == 0x0023 {
+				f.lnkctl3 = 0xffff
+			}
+		}
+		if err := newEQLT(proto.Bool(true), 3, 5).speedStep(); !isLinkDown(err) {
+			t.Fatalf("speedStep() error = %v, want ErrLinkDown", err)
+		}
+		if f.retrains != 0 || len(f.lnkctl3Writes) != 0 {
+			t.Errorf("retrains = %d, lnkctl3Writes = %#04x, want 0 and none", f.retrains, f.lnkctl3Writes)
+		}
+	})
+
+	t.Run("lnkctl3 0xffff before restore retrain returns ErrLinkDown without restore retrain", func(t *testing.T) {
+		f := newEQLink(t, 0x0002, false)
+		f.refuse = map[uint16]bool{4: true}
+		origWriteWord := pciWriteWord
+		pciWriteWord = func(dev pci.Dev, addr int32, val uint16) {
+			origWriteWord(dev, addr, val)
+			if addr == fakeDspCap+pci.ExpLnkCtl2 && f.retrains == 2 && val == 0x0025 {
+				f.lnkctl3 = 0xffff
+			}
+		}
+		err := newEQLT(proto.Bool(true), 3, 4, 5).speedStep()
+		if err == nil || !strings.Contains(err.Error(), "failed to restore the link speed") || !isLinkDown(err) {
+			t.Fatalf("speedStep() error = %v, want restore ErrLinkDown", err)
+		}
+		if f.retrains != 2 {
+			t.Errorf("retrains = %d, want 2 (no restore retrain on 0xffff)", f.retrains)
+		}
+	})
+}
+
 func TestSupportedLinkSpeeds(t *testing.T) {
 	testCases := []struct {
 		name    string
@@ -2858,12 +3136,25 @@ func TestLinkTrainRejectsInvalidSpeedSteps(t *testing.T) {
 }
 
 func TestSpeedStepTimeout(t *testing.T) {
-	if got := speedStepTimeout(&pb.LinkTrain{}); got != defaultSpeedStepTimeout {
-		t.Errorf("speedStepTimeout(unset) = %v, want %v", got, defaultSpeedStepTimeout)
+	testCases := []struct {
+		name string
+		cfg  *pb.LinkTrain
+		want time.Duration
+	}{
+		{name: "unset speed_step defaults to EQ timeout", cfg: &pb.LinkTrain{}, want: defaultSpeedStepEQTimeout},
+		{name: "unset perform_eq defaults to EQ timeout", cfg: &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{}}, want: defaultSpeedStepEQTimeout},
+		{name: "perform_eq true defaults to EQ timeout", cfg: &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{PerformEq: proto.Bool(true)}}, want: defaultSpeedStepEQTimeout},
+		{name: "perform_eq false defaults to non-EQ timeout", cfg: &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{PerformEq: proto.Bool(false)}}, want: defaultSpeedStepTimeout},
+		{name: "explicit timeout honored when perform_eq unset", cfg: &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{TimeoutMs: 250}}, want: 250 * time.Millisecond},
+		{name: "explicit timeout below default honored when perform_eq true", cfg: &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{PerformEq: proto.Bool(true), TimeoutMs: 50}}, want: 50 * time.Millisecond},
+		{name: "explicit timeout honored when perform_eq false", cfg: &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{PerformEq: proto.Bool(false), TimeoutMs: 250}}, want: 250 * time.Millisecond},
 	}
-	cfg := &pb.LinkTrain{SpeedStep: &pb.LinkTrain_SpeedStepConfig{TimeoutMs: 250}}
-	if got, want := speedStepTimeout(cfg), 250*time.Millisecond; got != want {
-		t.Errorf("speedStepTimeout(250) = %v, want %v", got, want)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := speedStepTimeout(tc.cfg); got != tc.want {
+				t.Errorf("speedStepTimeout(%v) = %v, want %v", tc.cfg, got, tc.want)
+			}
+		})
 	}
 }
 
