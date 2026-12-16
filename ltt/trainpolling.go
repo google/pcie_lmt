@@ -39,6 +39,7 @@ const (
 type linkUpState struct {
 	dsplnksta uint16
 	usplnksta uint16
+	uspRead   bool
 }
 
 // linkDisableState holds the PCIe config register values read during link-disable polling.
@@ -49,6 +50,9 @@ type linkDisableState struct {
 }
 
 func (s linkUpState) String() string {
+	if !s.uspRead {
+		return fmt.Sprintf("{dsplnksta: 0x%04x, usplnksta: unread}", s.dsplnksta)
+	}
 	return fmt.Sprintf("{dsplnksta: 0x%04x, usplnksta: 0x%04x}", s.dsplnksta, s.usplnksta)
 }
 
@@ -78,25 +82,74 @@ func pollUntil[T any](lt *Linktest, readWords func() T, until func(T) string, ti
 	}
 }
 
+// isDspL0 reports whether dsplnksta indicates a reachable link in L0 (DL_Active=1, LT=0).
+func isDspL0(dsplnksta uint16) bool {
+	return !isUnreachableWord(dsplnksta) && dsplnksta&pci.ExpLnkStaDLActive != 0 && dsplnksta&pci.ExpLnkStaTrain == 0
+}
+
+// waitDspL0 waits for Link Training to clear if set and verifies the DSP reports L0.
+func (lt *Linktest) waitDspL0() (uint16, error) {
+	dspLnksta := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
+	if !isUnreachableWord(dspLnksta) && dspLnksta&pci.ExpLnkStaTrain != 0 {
+		var err error
+		if dspLnksta, err = lt.pollNotTrainingSta(); err != nil {
+			return dspLnksta, err
+		}
+	}
+	if isUnreachableWord(dspLnksta) || dspLnksta&pci.ExpLnkStaDLActive == 0 {
+		return dspLnksta, &TrainError{Code: ErrLinkDown, Message: fmt.Sprintf("link not in L0 (DSP LnkSta=0x%04x)", dspLnksta)}
+	}
+	return dspLnksta, nil
+}
+
+// classifyLinkTimeout classifies a timeout from the last DSP Link Status, touching the USP
+// only when the DSP is in L0.
+func (lt *Linktest) classifyLinkTimeout(last linkUpState, reason string) *TrainError {
+	if isUnreachableWord(last.dsplnksta) || last.dsplnksta&pci.ExpLnkStaDLActive == 0 {
+		return &TrainError{Code: ErrLinkDown, Message: reason}
+	}
+	if last.dsplnksta&pci.ExpLnkStaTrain != 0 {
+		return &TrainError{Code: ErrLinkUpTimeout, Message: reason}
+	}
+	if !last.uspRead {
+		last.usplnksta = pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
+	}
+	if last.usplnksta == lnkdownUspLnkSta {
+		return &TrainError{Code: ErrLinkDown, Message: reason}
+	}
+	return &TrainError{Code: ErrLinkUpTimeout, Message: reason}
+}
+
+func formatLinkUpReasons(reasons []string, s linkUpState) string {
+	if !s.uspRead {
+		return fmt.Sprintf("%s (dsplnksta: 0x%04x)", strings.Join(reasons, ", "), s.dsplnksta)
+	}
+	return fmt.Sprintf("%s (dsplnksta: 0x%04x, usplnksta: 0x%04x)",
+		strings.Join(reasons, ", "), s.dsplnksta, s.usplnksta)
+}
+
 func (lt *Linktest) getLinkUpState() linkUpState {
 	dspLnksta := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
 	// Debug only log (v=3).
 	log.V(3).Infof("BDF:[%s]: pollLinkUp: read dsplnksta=0x%04x", lt.Cfg.GetUspBdf(), dspLnksta)
-	uspLnksta := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
-	// Debug only log (v=3).
-	log.V(3).Infof("BDF:[%s]: pollLinkUp: read usplnksta=0x%04x", lt.Cfg.GetUspBdf(), uspLnksta)
-	return linkUpState{
-		dsplnksta: dspLnksta,
-		usplnksta: uspLnksta,
+	state := linkUpState{dsplnksta: dspLnksta}
+	if isDspL0(dspLnksta) {
+		state.usplnksta = pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
+		state.uspRead = true
+		// Debug only log (v=3).
+		log.V(3).Infof("BDF:[%s]: pollLinkUp: read usplnksta=0x%04x", lt.Cfg.GetUspBdf(), state.usplnksta)
 	}
+	return state
 }
 
 // linkNotUpReasons returns the individual reasons why the link is not yet up, or nil if it is up.
 func linkNotUpReasons(s linkUpState, preResetSpeed uint16) []string {
+	if isUnreachableWord(s.dsplnksta) {
+		return []string{fmt.Sprintf("DSP Link Status is 0x%04x", s.dsplnksta)}
+	}
 	trainingBit := (s.dsplnksta & pci.ExpLnkStaTrain) != 0
 	dlActBit := (s.dsplnksta & pci.ExpLnkStaDLActive) != 0
 	dspCurrentSpeed := s.dsplnksta & pci.ExpLnkStaSpeedMask
-	uspCurrentSpeed := s.usplnksta & pci.ExpLnkStaSpeedMask
 
 	var reasons []string
 	if trainingBit {
@@ -104,6 +157,16 @@ func linkNotUpReasons(s linkUpState, preResetSpeed uint16) []string {
 	}
 	if !dlActBit {
 		reasons = append(reasons, "data link not active")
+	}
+	if !s.uspRead {
+		if len(reasons) == 0 {
+			if dspCurrentSpeed < preResetSpeed {
+				reasons = append(reasons, fmt.Sprintf(
+					"speed downgrade (0x%x < 0x%x)", dspCurrentSpeed, preResetSpeed))
+			}
+			reasons = append(reasons, "USP Link Status unread")
+		}
+		return reasons
 	}
 	if s.usplnksta == lnkdownUspLnkSta {
 		reasons = append(reasons, fmt.Sprintf("USP Link Status is 0x%04x", s.usplnksta))
@@ -113,6 +176,7 @@ func linkNotUpReasons(s linkUpState, preResetSpeed uint16) []string {
 			reasons = append(reasons, fmt.Sprintf(
 				"speed downgrade (0x%x < 0x%x)", dspCurrentSpeed, preResetSpeed))
 		}
+		uspCurrentSpeed := s.usplnksta & pci.ExpLnkStaSpeedMask
 		if uspCurrentSpeed < preResetSpeed {
 			reasons = append(reasons, fmt.Sprintf(
 				"USP speed downgrade (0x%x < 0x%x)", uspCurrentSpeed, preResetSpeed))
@@ -128,30 +192,36 @@ func linkNotUpReason(s linkUpState, preResetSpeed uint16, uspBdf string) string 
 	if len(reasons) == 0 {
 		return ""
 	}
-	ret := fmt.Sprintf("%s (dsplnksta: 0x%04x, usplnksta: 0x%04x)",
-		strings.Join(reasons, ", "), s.dsplnksta, s.usplnksta)
+	ret := formatLinkUpReasons(reasons, s)
 	// Debug only log (v=3).
 	log.V(3).Infof("BDF:[%s]: pollLinkUp still not finished: %s", uspBdf, ret)
 	return ret
 }
 
-// pollNotTraining waits until the Downstream Port Link Training bit (pci.ExpLnkStaTrain) is 0b
-// before software writes Perform Equalization or Retrain Link (PCIe Base Spec Sec 7.5.3.7).
-func (lt *Linktest) pollNotTraining() error {
+// pollNotTrainingSta polls until pci.ExpLnkStaTrain clears and returns the final DSP LnkSta.
+func (lt *Linktest) pollNotTrainingSta() (uint16, error) {
 	dspLnkstaAddr := lt.dspPCIeCapOffset + pci.ExpLnkSta
+	var last uint16
 	readWords := func() uint16 {
-		return pciReadWord(lt.Dsp, dspLnkstaAddr)
+		last = pciReadWord(lt.Dsp, dspLnkstaAddr)
+		return last
 	}
 	notTraining := func(dsplnksta uint16) string {
-		if (dsplnksta & pci.ExpLnkStaTrain) != 0 {
+		if !isUnreachableWord(dsplnksta) && (dsplnksta&pci.ExpLnkStaTrain) != 0 {
 			return fmt.Sprintf("stuck in training before retrain (dsplnksta: 0x%04x)", dsplnksta)
 		}
 		return ""
 	}
 	if reason := pollUntil(lt, readWords, notTraining, lt.linkUpTimeout, lt.linkStatusPollInterval); reason != "" {
-		return &TrainError{Code: ErrLinkUpTimeout, Message: reason}
+		if isUnreachableWord(last) || last&pci.ExpLnkStaDLActive == 0 {
+			return last, &TrainError{Code: ErrLinkDown, Message: reason}
+		}
+		return last, &TrainError{Code: ErrLinkUpTimeout, Message: reason}
 	}
-	return nil
+	if isUnreachableWord(last) {
+		return last, &TrainError{Code: ErrLinkDown, Message: fmt.Sprintf("DSP Link Status is 0x%04x", last)}
+	}
+	return last, nil
 }
 
 // pollRetrainComplete polls until a Link Retrain (with or without Equalization) has transitioned
@@ -161,25 +231,30 @@ func (lt *Linktest) pollNotTraining() error {
 //   - pci.ExpLnkStaTrain == 0b, pci.ExpLnkStaDLActive == 1b, USP Link Status != 0xffff, and both
 //     DSP and USP Current Link Speeds >= preResetSpeed.
 func (lt *Linktest) pollRetrainComplete(preResetSpeed uint16) error {
+	var last linkUpState
 	readWords := func() linkUpState {
-		return lt.getLinkUpState()
+		last = linkUpState{dsplnksta: pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)}
+		if isDspL0(last.dsplnksta) && (last.dsplnksta&pci.ExpLnkStaBWMgmt) != 0 {
+			last.usplnksta = pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
+			last.uspRead = true
+		}
+		return last
 	}
 	retrainDone := func(s linkUpState) string {
 		var reasons []string
-		if (s.dsplnksta & pci.ExpLnkStaBWMgmt) == 0 {
+		if !isUnreachableWord(s.dsplnksta) && (s.dsplnksta&pci.ExpLnkStaBWMgmt) == 0 {
 			reasons = append(reasons, "retrain recovery not yet completed (BWMGMT=0)")
 		}
 		reasons = append(reasons, linkNotUpReasons(s, preResetSpeed)...)
 		if len(reasons) == 0 {
 			return ""
 		}
-		ret := fmt.Sprintf("%s (dsplnksta: 0x%04x, usplnksta: 0x%04x)",
-			strings.Join(reasons, ", "), s.dsplnksta, s.usplnksta)
+		ret := formatLinkUpReasons(reasons, s)
 		log.V(3).Infof("BDF:[%s]: pollRetrainComplete still not finished: %s", lt.Cfg.GetUspBdf(), ret)
 		return ret
 	}
 	if reason := pollUntil(lt, readWords, retrainDone, lt.linkUpTimeout, lt.linkStatusPollInterval); reason != "" {
-		return &TrainError{Code: ErrLinkUpTimeout, Message: reason}
+		return lt.classifyLinkTimeout(last, reason)
 	}
 	return nil
 }
@@ -190,23 +265,16 @@ func (lt *Linktest) pollRetrainComplete(preResetSpeed uint16) error {
 // It returns nil if the link comes up at or above preResetSpeed within the timeout, and
 // a TrainError otherwise.
 func (lt *Linktest) pollLinkUp(preResetSpeed uint16) error {
+	var last linkUpState
 	readWords := func() linkUpState {
-		return lt.getLinkUpState()
+		last = lt.getLinkUpState()
+		return last
 	}
 	linkUp := func(s linkUpState) string {
 		return linkNotUpReason(s, preResetSpeed, lt.Cfg.GetUspBdf())
 	}
 	if reason := pollUntil(lt, readWords, linkUp, lt.linkUpTimeout, lt.linkStatusPollInterval); reason != "" {
-		// Distinguish "the upstream port never answered" from "the link came up wrong".
-		// Both end the poll, but only the latter is a statement about link speed or width.
-		// An all-ones Link Status means the device is not responding to config space access
-		// at all, so any field read against it would compare synthesized ones rather than a
-		// measurement. Reporting ErrLinkDown here keeps needFieldCheck() from running the
-		// field check, matching what secondaryBusReset() already does for the M_SBR path.
-		if lt.getLinkUpState().usplnksta == lnkdownUspLnkSta {
-			return &TrainError{Code: ErrLinkDown, Message: reason}
-		}
-		return &TrainError{Code: ErrLinkUpTimeout, Message: reason}
+		return lt.classifyLinkTimeout(last, reason)
 	}
 	// Wait for a short time to ensure the link is stable.
 	// Debug only log (v=3).
@@ -237,18 +305,18 @@ func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Dura
 		return got == speed || (orHigher && got > speed)
 	}
 	var last linkUpState
-	uspRead := false // Whether last.usplnksta was read.
 	readWords := func() linkUpState {
 		last = linkUpState{dsplnksta: pciReadWord(lt.Dsp, dspLnkstaAddr)}
-		uspRead = last.dsplnksta&pci.ExpLnkStaTrain == 0 &&
-			last.dsplnksta&pci.ExpLnkStaDLActive != 0 &&
-			speedOK(last.dsplnksta&pci.ExpLnkStaSpeedMask)
-		if uspRead {
+		if isDspL0(last.dsplnksta) && speedOK(last.dsplnksta&pci.ExpLnkStaSpeedMask) {
 			last.usplnksta = pciReadWord(lt.Usp, uspLnkstaAddr)
+			last.uspRead = true
 		}
 		return last
 	}
 	reached := func(s linkUpState) string {
+		if isUnreachableWord(s.dsplnksta) {
+			return fmt.Sprintf("DSP Link Status is 0x%04x", s.dsplnksta)
+		}
 		var reasons []string
 		if s.dsplnksta&pci.ExpLnkStaTrain != 0 {
 			reasons = append(reasons, "in training")
@@ -272,16 +340,7 @@ func (lt *Linktest) pollLinkSpeed(speed uint16, orHigher bool, timeout time.Dura
 		return ""
 	}
 	if reason := pollUntil(lt, readWords, reached, timeout, lt.linkStatusPollInterval); reason != "" {
-		// As in pollLinkUp, distinguish "the upstream port stopped answering" from "the link did
-		// not reach the speed". If the DSP never settled, the USP has not been read yet, so read
-		// it once now that the poll is over.
-		if !uspRead {
-			last.usplnksta = pciReadWord(lt.Usp, uspLnkstaAddr)
-		}
-		if last.usplnksta == lnkdownUspLnkSta {
-			return &TrainError{Code: ErrLinkDown, Message: reason}
-		}
-		return &TrainError{Code: ErrLinkUpTimeout, Message: reason}
+		return lt.classifyLinkTimeout(last, reason)
 	}
 	return nil
 }

@@ -186,7 +186,7 @@ func (lt *Linktest) retrainWithEQ() error {
 
 // retrainLink executes the PCIe Base Specification Link Retrain handshake (optionally requesting
 // Link Equalization first):
-//  1. Wait for Link Training (pci.ExpLnkStaTrain) to be 0b before writing control bits.
+//  1. Wait for DSP L0 (DL_Active == 1b, Link Training == 0b) before writing control bits.
 //  2. Clear Link Bandwidth Management Status (pci.ExpLnkStaBWMgmt, RW1C) when Link Bandwidth
 //     Notification Capability (pci.ExpLnkCapLBNC) is supported on the Downstream Port.
 //  3. Optionally set Perform Equalization (pci.SecLnkCtl3PerformEQ) in Link Control 3.
@@ -205,11 +205,11 @@ func (lt *Linktest) retrainLink(withEQ bool) error {
 		}
 	}
 
-	if err := lt.pollNotTraining(); err != nil {
+	dspLnkSta, err := lt.waitDspL0()
+	if err != nil {
 		return err
 	}
-
-	preResetSpeed := lt.dspLinkSpeed()
+	preResetSpeed := dspLnkSta & pci.ExpLnkStaSpeedMask
 
 	lnkctlAddr := lt.dspPCIeCapOffset + pci.ExpLnkCtl
 	origLnkctl := pciReadWord(dsp, lnkctlAddr)
@@ -328,18 +328,8 @@ func (lt *Linktest) secondaryBusReset() error {
 
 	// Check if the link is already up.
 	linkUpState := lt.getLinkUpState()
-	if linkUpState.usplnksta == lnkdownUspLnkSta {
-		return &TrainError{
-			Code:    ErrLinkDown,
-			Message: fmt.Sprintf("USP responds link status 0x%04x after SBR", linkUpState.usplnksta),
-		}
-	}
-	notUpReason := linkNotUpReason(linkUpState, uspPresetSpeed, lt.Cfg.GetUspBdf())
-	if notUpReason != "" {
-		return &TrainError{
-			Code:    ErrLinkUpTimeout,
-			Message: fmt.Sprintf("Link is not up after SBR: %s", notUpReason),
-		}
+	if notUpReason := linkNotUpReason(linkUpState, uspPresetSpeed, lt.Cfg.GetUspBdf()); notUpReason != "" {
+		return lt.classifyLinkTimeout(linkUpState, fmt.Sprintf("Link is not up after SBR: %s", notUpReason))
 	}
 	return nil
 }
@@ -489,10 +479,11 @@ func (lt *Linktest) restorePerformEQ(eq eqControl) {
 // Perform Equalization bit in Link Control 3, when managed) is restored, and the link is retrained
 // back to its starting speed if it is not already there.
 func (lt *Linktest) speedStep() (err error) {
-	if err := lt.pollNotTraining(); err != nil {
+	dspLnkSta, err := lt.waitDspL0()
+	if err != nil {
 		return err
 	}
-	startSpeed := lt.dspLinkSpeed()
+	startSpeed := dspLnkSta & pci.ExpLnkStaSpeedMask
 	lnkctl2Addr := lt.dspPCIeCapOffset + pci.ExpLnkCtl2
 	origLnkctl2 := pciReadWord(lt.Dsp, lnkctl2Addr)
 
@@ -577,7 +568,7 @@ func (lt *Linktest) setRetrainLink(lnkctl, clear uint16) {
 // is active, sets Retrain Link, and polls until both ends of the link are in L0 at speed, within
 // lt.speedStepTimeout.
 func (lt *Linktest) retrainToSpeed(speed uint16, eq eqControl) error {
-	if err := lt.pollNotTraining(); err != nil {
+	if _, err := lt.waitDspL0(); err != nil {
 		return err
 	}
 	lnkctl2Addr := lt.dspPCIeCapOffset + pci.ExpLnkCtl2
@@ -606,7 +597,7 @@ func (lt *Linktest) retrainToSpeed(speed uint16, eq eqControl) error {
 // restoreTargetSpeed writes origLnkctl2 back to the DSP's Link Control 2 Register. If the link is
 // then not at startSpeed, e.g. because a speed step failed, it retrains the link and polls until
 // it is back at or above startSpeed. When eq is active, it clears Perform Equalization after
-// pollNotTraining and before any restore retrain, and restores the original Perform Equalization
+// waitDspL0 and before any restore retrain, and restores the original Perform Equalization
 // bit on exit (preserving unrelated bits and skipping unreachable all-ones reads).
 //
 // It does not retrain if the link is down, as known from linkDown or from the USP's Link Status
@@ -620,18 +611,20 @@ func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, eq eqCont
 	if linkDown {
 		return nil
 	}
+	dspLnkSta, err := lt.waitDspL0()
+	if err != nil {
+		return fmt.Errorf("failed to restore the link speed: %w", err)
+	}
 	if usplnksta := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta); usplnksta == lnkdownUspLnkSta {
 		return &TrainError{Code: ErrLinkDown, Message: fmt.Sprintf(
 			"failed to restore the link speed: USP Link Status is 0x%04x", usplnksta)}
 	}
-	if err := lt.pollNotTraining(); err != nil {
-		return fmt.Errorf("failed to restore the link speed: %w", err)
-	}
-	if lt.dspLinkSpeed() == startSpeed {
+	dspSpeed := dspLnkSta & pci.ExpLnkStaSpeedMask
+	if dspSpeed == startSpeed {
 		return nil
 	}
 	log.Warningf("BDF:[%s]: Link speed is 0x%x after the speed steps, retraining back to 0x%x",
-		lt.Cfg.GetUspBdf(), lt.dspLinkSpeed(), startSpeed)
+		lt.Cfg.GetUspBdf(), dspSpeed, startSpeed)
 	if eq.lnkctl3Addr != 0 {
 		if err := lt.writePerformEQ(eq.lnkctl3Addr, false); err != nil {
 			return fmt.Errorf("failed to restore the link speed: %w", err)
@@ -654,6 +647,10 @@ func (lt *Linktest) restoreTargetSpeed(origLnkctl2, startSpeed uint16, eq eqCont
 // See PCIe Spec 6.4 Ch. 7.5.3.18 Link Capabilities 2 Register.
 func supportedLinkSpeeds(dev pci.Dev, capOffset int32) (map[int32]bool, error) {
 	lnkcap2 := pciReadLong(dev, capOffset+pci.ExpLnkCap2)
+	if isUnreachableRead(pb.LinkTrain_PciConfigField_UINT32, lnkcap2) {
+		return nil, &TrainError{Code: ErrLinkDown, Message: fmt.Sprintf(
+			"device %s Link Capabilities 2 read 0x%08x", devBDF(dev), lnkcap2)}
+	}
 	// slsv is the Supported Link Speeds Vector, where bit n set means the Target Link Speed n+1 is
 	// supported.
 	slsv := pci.ExpLnkCap2Speed(lnkcap2)
@@ -677,9 +674,13 @@ func (lt *Linktest) dspLinkSpeed() uint16 {
 	return speed
 }
 
-// uspLinkSpeed returns the current link speed of the USP.
-// Returns ErrLinkDown if the link is down (USP link status value is 0xffff).
+// uspLinkSpeed returns the current link speed of the USP after waiting for the DSP to enter L0.
+// Returns ErrLinkDown if DSP Link Status is unreachable or DL_Active=0, or if USP Link Status is
+// 0xffff; returns ErrLinkUpTimeout if DSP remains stuck in Link Training with DL_Active=1.
 func (lt *Linktest) uspLinkSpeed() (uint16, error) {
+	if _, err := lt.waitDspL0(); err != nil {
+		return 0, err
+	}
 	staVal := pciReadWord(lt.Usp, lt.uspPCIeCapOffset+pci.ExpLnkSta)
 	if staVal == lnkdownUspLnkSta {
 		return 0, &TrainError{Code: ErrLinkDown, Message: "Failed to read USP link speed due to 0xffff"}
@@ -1098,16 +1099,8 @@ func (lt *Linktest) restorePortCTO(ctx context.Context, dev pci.Dev, capOffset i
 
 func (lt *Linktest) restoreCTO(ctx context.Context, dspOrig, uspOrig uint16) {
 	defer lt.restorePortCTO(ctx, lt.Dsp, lt.dspPCIeCapOffset, "DSP", dspOrig)
-	dspLnkSta := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
-	if !isUnreachableWord(dspLnkSta) && dspLnkSta&pci.ExpLnkStaTrain != 0 {
-		if err := lt.pollNotTraining(); err != nil {
-			log.WarningContextf(ctx, "BDF:[%s]: Skipping USP DevCtl2[3:0] restore: %v", lt.Cfg.GetUspBdf(), err)
-			return
-		}
-		dspLnkSta = pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
-	}
-	if isUnreachableWord(dspLnkSta) || dspLnkSta&pci.ExpLnkStaDLActive == 0 || dspLnkSta&pci.ExpLnkStaTrain != 0 {
-		log.WarningContextf(ctx, "BDF:[%s]: Skipping USP DevCtl2[3:0] restore: link not ready (DSP LnkSta=0x%04x)", lt.Cfg.GetUspBdf(), dspLnkSta)
+	if dspLnkSta, err := lt.waitDspL0(); err != nil {
+		log.WarningContextf(ctx, "BDF:[%s]: Skipping USP DevCtl2[3:0] restore: link not ready (DSP LnkSta=0x%04x, err=%v)", lt.Cfg.GetUspBdf(), dspLnkSta, err)
 		return
 	}
 	lt.restorePortCTO(ctx, lt.Usp, lt.uspPCIeCapOffset, "USP", uspOrig)

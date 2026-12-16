@@ -2004,19 +2004,37 @@ func TestRetrainHandshake(t *testing.T) {
 }
 
 func TestLinkNotUpReasons(t *testing.T) {
+	const gen5L0 = pci.ExpLnkStaDLActive | 5
 	testCases := []struct {
-		name   string
-		dspSta uint16
-		want   []string
+		name  string
+		state linkUpState
+		want  []string
 	}{
-		{name: "link up", dspSta: pci.ExpLnkStaDLActive | 5},
-		{name: "stuck in training", dspSta: pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, want: []string{"stuck in training"}},
-		{name: "data link not active", dspSta: 5, want: []string{"data link not active"}},
+		{name: "link up", state: linkUpState{dsplnksta: gen5L0, usplnksta: 5, uspRead: true}},
+		{name: "DSP 0xffff", state: linkUpState{dsplnksta: 0xffff}, want: []string{"DSP Link Status is 0xffff"}},
+		{name: "stuck in training", state: linkUpState{dsplnksta: gen5L0 | pci.ExpLnkStaTrain}, want: []string{"stuck in training"}},
+		{name: "data link not active", state: linkUpState{dsplnksta: 5}, want: []string{"data link not active"}},
+		{name: "L0 with unread USP", state: linkUpState{dsplnksta: gen5L0}, want: []string{"USP Link Status unread"}},
+		{
+			name:  "L0 downgrade with unread USP",
+			state: linkUpState{dsplnksta: pci.ExpLnkStaDLActive | 1},
+			want:  []string{"speed downgrade (0x1 < 0x5)", "USP Link Status unread"},
+		},
+		{
+			name:  "USP 0xffff",
+			state: linkUpState{dsplnksta: gen5L0, usplnksta: lnkdownUspLnkSta, uspRead: true},
+			want:  []string{"USP Link Status is 0xffff"},
+		},
+		{
+			name:  "DSP and USP speed downgrade",
+			state: linkUpState{dsplnksta: pci.ExpLnkStaDLActive | 3, usplnksta: 1, uspRead: true},
+			want:  []string{"speed downgrade (0x3 < 0x5)", "USP speed downgrade (0x1 < 0x5)"},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := linkNotUpReasons(linkUpState{dsplnksta: tc.dspSta, usplnksta: 5}, 5); !slices.Equal(got, tc.want) {
-				t.Errorf("linkNotUpReasons(0x%04x) = %v, want %v", tc.dspSta, got, tc.want)
+			if got := linkNotUpReasons(tc.state, 5); !slices.Equal(got, tc.want) {
+				t.Errorf("linkNotUpReasons(%+v, 5) = %v, want %v", tc.state, got, tc.want)
 			}
 		})
 	}
@@ -2247,6 +2265,9 @@ type fakeSpeedStepLink struct {
 	retrains          int
 	secCapLookups     int
 	otherWrites       []int32 // Addresses of any other writes.
+	constDsp          uint16  // If non-zero, DSP Link Status always returns this value.
+	dspReads          int     // Total DSP Link Status reads.
+	uspReads          int     // Total USP Link Status reads.
 	uspMidRetrain     int     // USP Link Status reads while the last DSP read showed Link Training.
 	lnkctl3MidRetrain int     // Link Control 3 writes while the last DSP read showed Link Training.
 
@@ -2321,6 +2342,11 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 				return f.lnkctl3
 			}
 		case fakeDspCap + pci.ExpLnkSta:
+			f.dspReads++
+			if f.constDsp != 0 {
+				f.lastDspSta = f.constDsp
+				return f.constDsp
+			}
 			if f.down {
 				f.lastDspSta = 0
 				return 0
@@ -2334,6 +2360,7 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			}
 			return f.lastDspSta
 		case fakeUspCap + pci.ExpLnkSta:
+			f.uspReads++
 			if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
 				f.uspMidRetrain++
 			}
@@ -4067,4 +4094,249 @@ func TestCompletionTimeoutBracket(t *testing.T) {
 			t.Errorf("lt.recs missing original PcieDeviceControl2=0x1000: %v", lt.recs)
 		}
 	})
+}
+
+func newShortTimeoutLT() *Linktest {
+	lt := newSpeedStepLinktest(1, 5)
+	lt.linkUpTimeout = 8 * time.Millisecond
+	return lt
+}
+
+func TestWaitDspL0(t *testing.T) {
+	const (
+		gen5L0 = pci.ExpLnkStaDLActive | 5
+		gen5LT = pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5
+	)
+	tests := []struct {
+		name     string
+		queue    []uint16
+		constDsp uint16
+		down     bool
+		wantSta  uint16
+		wantCode TrainErrorCode
+	}{
+		{name: "already in L0", wantSta: gen5L0, wantCode: ErrNone},
+		{name: "transient LT clears to L0", queue: []uint16{gen5LT, gen5L0}, wantSta: gen5L0, wantCode: ErrNone},
+		{name: "stuck in LT with DL_Active", constDsp: gen5LT, wantSta: gen5LT, wantCode: ErrLinkUpTimeout},
+		{name: "stuck in LT without DL_Active", constDsp: pci.ExpLnkStaTrain, wantSta: pci.ExpLnkStaTrain, wantCode: ErrLinkDown},
+		{name: "DL_Active cleared", down: true, wantSta: 0, wantCode: ErrLinkDown},
+		{name: "DSP 0xffff immediately", queue: []uint16{0xffff}, wantSta: 0xffff, wantCode: ErrLinkDown},
+		{name: "DSP 0xffff during LT poll", queue: []uint16{gen5LT, 0xffff}, wantSta: 0xffff, wantCode: ErrLinkDown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGen5FakeLink(t)
+			f.queue = tc.queue
+			f.constDsp = tc.constDsp
+			f.down = tc.down
+
+			gotSta, err := newShortTimeoutLT().waitDspL0()
+			if gotSta != tc.wantSta {
+				t.Errorf("waitDspL0() status = 0x%04x, want 0x%04x", gotSta, tc.wantSta)
+			}
+			if tc.wantCode == ErrNone {
+				if err != nil {
+					t.Errorf("waitDspL0() unexpected error: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, &TrainError{Code: tc.wantCode}) {
+				t.Errorf("waitDspL0() err = %v, want TrainError{%v}", err, tc.wantCode)
+			}
+			if f.uspReads != 0 {
+				t.Errorf("waitDspL0() USP reads = %d, want 0", f.uspReads)
+			}
+		})
+	}
+}
+
+func TestPollingTimeoutDspL0Gating(t *testing.T) {
+	pollOps := []struct {
+		name string
+		run  func(*Linktest) error
+	}{
+		{name: "pollLinkSpeed", run: func(lt *Linktest) error { return lt.pollLinkSpeed(3, false, 8*time.Millisecond) }},
+		{name: "pollRetrainComplete", run: func(lt *Linktest) error { return lt.pollRetrainComplete(5) }},
+		{name: "pollLinkUp", run: func(lt *Linktest) error { return lt.pollLinkUp(5) }},
+	}
+	tests := []struct {
+		name         string
+		constDsp     uint16
+		uspAllOnes   bool
+		wantCode     TrainErrorCode
+		wantUspReads int
+	}{
+		{name: "DSP unreachable 0xffff", constDsp: 0xffff, wantCode: ErrLinkDown, wantUspReads: 0},
+		{name: "DSP DL_Active=0", constDsp: 0, wantCode: ErrLinkDown, wantUspReads: 0},
+		{name: "DSP LT=1 with DL_Active=0", constDsp: pci.ExpLnkStaTrain, wantCode: ErrLinkDown, wantUspReads: 0},
+		{name: "DSP stuck in LT with DL_Active=1", constDsp: pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 1, wantCode: ErrLinkUpTimeout, wantUspReads: 0},
+		{name: "DSP L0 wrong speed and USP 0xffff", constDsp: pci.ExpLnkStaDLActive | 1, uspAllOnes: true, wantCode: ErrLinkDown, wantUspReads: 1},
+		{name: "DSP L0 wrong speed and USP reachable", constDsp: pci.ExpLnkStaDLActive | 1, wantCode: ErrLinkUpTimeout, wantUspReads: 1},
+	}
+	for _, op := range pollOps {
+		for _, tc := range tests {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				f := newGen5FakeLink(t)
+				f.constDsp = tc.constDsp
+				f.down = tc.constDsp == 0
+				f.uspAllOnes = tc.uspAllOnes
+
+				err := op.run(newShortTimeoutLT())
+				if !errors.Is(err, &TrainError{Code: tc.wantCode}) {
+					t.Errorf("%s() err = %v, want TrainError{%v}", op.name, err, tc.wantCode)
+				}
+				if tc.wantUspReads == 0 {
+					if f.uspReads != 0 {
+						t.Errorf("%s() uspReads=%d, want 0", op.name, f.uspReads)
+					}
+				} else if op.name == "pollLinkUp" {
+					if f.uspReads < 1 {
+						t.Errorf("%s() uspReads=%d, want >= 1", op.name, f.uspReads)
+					}
+				} else if f.uspReads != tc.wantUspReads {
+					t.Errorf("%s() uspReads=%d, want %d", op.name, f.uspReads, tc.wantUspReads)
+				}
+				if f.uspMidRetrain != 0 {
+					t.Errorf("%s() uspMidRetrain=%d, want 0", op.name, f.uspMidRetrain)
+				}
+			})
+		}
+	}
+
+	t.Run("pollRetrainComplete defers USP read until L0 with BWMGMT=1", func(t *testing.T) {
+		const gen5L0 = pci.ExpLnkStaDLActive | 5
+		f := newGen5FakeLink(t)
+		f.queue = []uint16{gen5L0, gen5L0 | pci.ExpLnkStaTrain, gen5L0 | pci.ExpLnkStaBWMgmt}
+		if err := newShortTimeoutLT().pollRetrainComplete(5); err != nil {
+			t.Fatalf("pollRetrainComplete() unexpected error: %v", err)
+		}
+		if f.uspReads != 1 || f.uspMidRetrain != 0 {
+			t.Errorf("pollRetrainComplete() uspReads=%d uspMidRetrain=%d, want 1/0", f.uspReads, f.uspMidRetrain)
+		}
+	})
+}
+
+func TestTrainingHelpersDspL0Gating(t *testing.T) {
+	t.Run("restoreTargetSpeed waits for transient LT before reading USP", func(t *testing.T) {
+		f := newGen5FakeLink(t)
+		f.speed = 1
+		f.queue = []uint16{pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 1, pci.ExpLnkStaDLActive | 1}
+
+		err := newShortTimeoutLT().restoreTargetSpeed(0x0025, 5, eqControl{}, false)
+		if err != nil || f.uspMidRetrain != 0 || f.speed != 5 || f.retrains != 1 {
+			t.Errorf("restoreTargetSpeed() err=%v uspMidRetrain=%d speed=%d retrains=%d, want nil/0/5/1",
+				err, f.uspMidRetrain, f.speed, f.retrains)
+		}
+	})
+
+	t.Run("supportedLinkSpeeds rejects 0xffffffff as ErrLinkDown", func(t *testing.T) {
+		f := newGen5FakeLink(t)
+		f.dspLnkCap2 = 0xffffffff
+		if _, err := supportedLinkSpeeds(pci.Dev{}, fakeDspCap); !isLinkDown(err) {
+			t.Errorf("supportedLinkSpeeds(0xffffffff) err = %v, want ErrLinkDown", err)
+		}
+	})
+
+	t.Run("secondaryBusReset post-SBR classification gates USP on DSP L0", func(t *testing.T) {
+		origTeardown := Teardownwait
+		Teardownwait = 0
+		t.Cleanup(func() { Teardownwait = origTeardown })
+		const gen5L0 = pci.ExpLnkStaDLActive | 5
+		cases := []struct {
+			name            string
+			postDsp         uint16
+			postUsp         uint16
+			wantCode        TrainErrorCode
+			wantPostUspRead int
+		}{
+			{name: "DSP 0xffff", postDsp: 0xffff, postUsp: 0xffff, wantCode: ErrLinkDown, wantPostUspRead: 0},
+			{name: "DSP DL_Active=0", postDsp: 0, postUsp: 0xffff, wantCode: ErrLinkDown, wantPostUspRead: 0},
+			{name: "DSP DL_Active=1 LT=1", postDsp: gen5L0 | pci.ExpLnkStaTrain, postUsp: gen5L0, wantCode: ErrLinkUpTimeout, wantPostUspRead: 0},
+			{name: "DSP L0 USP 0xffff", postDsp: gen5L0, postUsp: lnkdownUspLnkSta, wantCode: ErrLinkDown, wantPostUspRead: 1},
+			{name: "DSP L0 speed downgrade", postDsp: pci.ExpLnkStaDLActive | 1, postUsp: pci.ExpLnkStaDLActive | 1, wantCode: ErrLinkUpTimeout, wantPostUspRead: 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				origRead, origWrite := pciReadWord, pciWriteWord
+				t.Cleanup(func() { pciReadWord, pciWriteWord = origRead, origWrite })
+				var bridgeCtl uint16
+				var sbrCleared bool
+				var postUspReads int
+				pciReadWord = func(_ pci.Dev, addr int32) uint16 {
+					switch addr {
+					case pci.RegBridgeCtl:
+						return bridgeCtl
+					case fakeDspCap + pci.ExpLnkSta:
+						if sbrCleared {
+							return tc.postDsp
+						}
+						return gen5L0
+					case fakeUspCap + pci.ExpLnkSta:
+						if sbrCleared {
+							postUspReads++
+							return tc.postUsp
+						}
+						return gen5L0
+					default:
+						return 0
+					}
+				}
+				pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
+					if addr == pci.RegBridgeCtl {
+						bridgeCtl = val
+						if val&pci.BridgeCtlBusReset == 0 {
+							sbrCleared = true
+						}
+					}
+				}
+				err := newShortTimeoutLT().secondaryBusReset()
+				if !errors.Is(err, &TrainError{Code: tc.wantCode}) {
+					t.Errorf("secondaryBusReset() err = %v, want TrainError{%v}", err, tc.wantCode)
+				}
+				if postUspReads != tc.wantPostUspRead {
+					t.Errorf("secondaryBusReset() post-SBR USP reads = %d, want %d", postUspReads, tc.wantPostUspRead)
+				}
+			})
+		}
+	})
+
+	helperOps := []struct {
+		name string
+		run  func(*Linktest) error
+	}{
+		{name: "restoreTargetSpeed", run: func(lt *Linktest) error { return lt.restoreTargetSpeed(0x0025, 5, eqControl{}, false) }},
+		{name: "speedStep", run: func(lt *Linktest) error { return lt.speedStep() }},
+		{name: "uspLinkSpeed", run: func(lt *Linktest) error { _, err := lt.uspLinkSpeed(); return err }},
+		{name: "retrainLink", run: func(lt *Linktest) error { return lt.retrainLink(false) }},
+		{name: "retrainToSpeed", run: func(lt *Linktest) error { return lt.retrainToSpeed(3, eqControl{}) }},
+	}
+	dspCases := []struct {
+		name     string
+		constDsp uint16
+		wantCode TrainErrorCode
+	}{
+		{name: "DSP stuck in LT", constDsp: pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 1, wantCode: ErrLinkUpTimeout},
+		{name: "DSP DL_Active=0", constDsp: 0, wantCode: ErrLinkDown},
+		{name: "DSP LT=1 without DL_Active", constDsp: pci.ExpLnkStaTrain, wantCode: ErrLinkDown},
+		{name: "DSP 0xffff", constDsp: 0xffff, wantCode: ErrLinkDown},
+	}
+	for _, op := range helperOps {
+		for _, tc := range dspCases {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				f := newGen5FakeLink(t)
+				f.speed = 1
+				f.constDsp = tc.constDsp
+				f.down = tc.constDsp == 0
+
+				err := op.run(newShortTimeoutLT())
+				if !errors.Is(err, &TrainError{Code: tc.wantCode}) {
+					t.Errorf("%s() err = %v, want TrainError{%v}", op.name, err, tc.wantCode)
+				}
+				if f.uspReads != 0 || f.uspMidRetrain != 0 || f.retrains != 0 {
+					t.Errorf("%s() uspReads=%d uspMidRetrain=%d retrains=%d, want 0/0/0",
+						op.name, f.uspReads, f.uspMidRetrain, f.retrains)
+				}
+			})
+		}
+	}
 }
