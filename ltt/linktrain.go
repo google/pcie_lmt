@@ -22,14 +22,17 @@
 package linktrain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	log "github.com/golang/glog"
@@ -95,6 +98,11 @@ var (
 	Teardownwait = 200 * time.Millisecond
 
 	pciScanDevices = pci.ScanDevices
+	pciDevValid    = (pci.Dev).Valid
+	signalNotify   = signal.Notify
+	signalStop     = signal.Stop
+	signalReset    = signal.Reset
+	signalKill     = syscall.Kill
 )
 
 // OcpInit initializes the OCP output headers.
@@ -1386,7 +1394,7 @@ func (lt *Linktest) recordInitialCheckFail(res checkResult, diag *ocppb.Diagnosi
 }
 
 // trainLoop trains one link iteratively.
-var trainLoop = func(lt *Linktest) {
+var trainLoop = func(ctx context.Context, lt *Linktest) {
 	cfg := lt.Cfg
 	itr := int(cfg.GetIterations())
 
@@ -1413,7 +1421,7 @@ var trainLoop = func(lt *Linktest) {
 
 		if f.Expected == nil {
 			if f.GetState() != pb.LinkTrain_PciConfigField_S_ERROR {
-				log.Errorf("BDF:[%s]: [Field %-25s] Field check missing expected value", lt.Cfg.GetUspBdf(), f.GetName())
+				log.ErrorContextf(ctx, "BDF:[%s]: [Field %-25s] Field check missing expected value", lt.Cfg.GetUspBdf(), f.GetName())
 			}
 			state := pb.LinkTrain_PciConfigField_S_ERROR
 			f.State = state
@@ -1481,6 +1489,10 @@ var trainLoop = func(lt *Linktest) {
 	deviceUnresponsive := false
 
 	for i := 0; i < itr; i++ {
+		if ctx.Err() != nil {
+			log.WarningContextf(ctx, "BDF:[%s]: Link training cancelled before iteration %d of %d: %v", cfg.GetUspBdf(), i, itr, ctx.Err())
+			break
+		}
 		timeBeforeIteration := time.Now()
 		var trainErr error
 		switch lt.Cfg.GetMethod() {
@@ -1497,7 +1509,7 @@ var trainLoop = func(lt *Linktest) {
 		}
 		iterationDuration := time.Now().Sub(timeBeforeIteration)
 		if trainErr != nil {
-			log.Errorf("BDF:[%s]: Link training failed (time spent: %v): %v",
+			log.ErrorContextf(ctx, "BDF:[%s]: Link training failed (time spent: %v): %v",
 				lt.Cfg.GetUspBdf(), iterationDuration, trainErr)
 		}
 		// A device that is not answering reaches us two ways: as ErrLinkDown from the training
@@ -1531,7 +1543,7 @@ var trainLoop = func(lt *Linktest) {
 			// spend the full linkUpTimeout and report the same thing, so stop regardless of
 			// continue.
 			if deviceUnresponsive {
-				log.Warningf("BDF:[%s]: device stopped responding to config space access; "+
+				log.WarningContextf(ctx, "BDF:[%s]: device stopped responding to config space access; "+
 					"stopping after iteration %d of %d. The link cannot be measured or recovered "+
 					"from here.", lt.Cfg.GetUspBdf(), i, itr)
 				break
@@ -1540,12 +1552,17 @@ var trainLoop = func(lt *Linktest) {
 			passCnt := cfg.GetPassCount() + 1
 			cfg.PassCount = &passCnt
 		}
-		log.V(1).Infof("BDF:[%s]: Iteration:%d; Pass:%d; Fail:%d; TrainingTimeSpent: %v; TrainErr: %v",
+		log.V(1).InfoContextf(ctx, "BDF:[%s]: Iteration:%d; Pass:%d; Fail:%d; TrainingTimeSpent: %v; TrainErr: %v",
 			cfg.GetUspBdf(), i, cfg.GetPassCount(), cfg.GetFailCount(), iterationDuration, trainErr)
 	}
 
+	// Snapshot cancellation once so Diagnosis and TestStepEnd cannot contradict each other.
+	canceled := ctx.Err() != nil
+	emitDiag := true
 	// Logs at the end if no failure.
-	if cfg.GetFailCount() == 0 && cfg.GetPassCount() > 0 {
+	if canceled && cfg.GetFailCount() == 0 {
+		emitDiag = false // Avoid emitting an unmapped verdict on cancel.
+	} else if cfg.GetFailCount() == 0 && cfg.GetPassCount() > 0 {
 		lt.log()
 		lt.Pass = true
 		diag.Type = ocppb.Diagnosis_PASS
@@ -1570,14 +1587,16 @@ var trainLoop = func(lt *Linktest) {
 			lt.hwinfo, cfg.GetPassCount(), cfg.GetFailCount())
 	}
 
-	stepArti = &ocppb.TestStepArtifact{
-		Artifact:   &ocppb.TestStepArtifact_Diagnosis{Diagnosis: diag},
-		TestStepId: lt.hwinfo,
+	if emitDiag {
+		stepArti = &ocppb.TestStepArtifact{
+			Artifact:   &ocppb.TestStepArtifact_Diagnosis{Diagnosis: diag},
+			TestStepId: lt.hwinfo,
+		}
+		outArti = &ocppb.OutputArtifact{
+			Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
+		}
+		outputArtifact(outArti)
 	}
-	outArti = &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
-	}
-	outputArtifact(outArti)
 
 	// Restores the recorded fields.
 	lt.restore()
@@ -1601,6 +1620,9 @@ var trainLoop = func(lt *Linktest) {
 	// OCP TestStepEnd
 	stepEnd := &ocppb.TestStepEnd{
 		Status: ocppb.TestRunEnd_COMPLETE,
+	}
+	if canceled {
+		stepEnd.Status = ocppb.TestRunEnd_ERROR
 	}
 	stepArti = &ocppb.TestStepArtifact{
 		Artifact:   &ocppb.TestStepArtifact_TestStepEnd{TestStepEnd: stepEnd},
@@ -1669,11 +1691,20 @@ var ocpTestRunStart = func(cfg *pb.LinkTrain) {
 
 // LinkTrain is the top-level function.
 // It identifies links to be tested, tests them in parallel, and writes out the result.
-func LinkTrain(cfg *pb.LinkTrain) (pass bool, _ error) {
+func LinkTrain(cfg *pb.LinkTrain) (bool, error) {
+	return RunContext(context.Background(), cfg)
+}
+
+// RunContext is like LinkTrain, but stops cleanly between training
+// iterations when ctx is canceled so deferred register restoration runs.
+func RunContext(ctx context.Context, cfg *pb.LinkTrain) (pass bool, _ error) {
 	if err := validateLinkTarget(cfg.GetLinkTarget()); err != nil {
 		return false, err
 	}
 	if err := validateSpeedSteps(cfg); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
@@ -1684,7 +1715,7 @@ func LinkTrain(cfg *pb.LinkTrain) (pass bool, _ error) {
 
 	// Gets a list of PCI devices.
 	devs := pciScanDevices()
-	if !devs.Valid() {
+	if !pciDevValid(devs) {
 		err = fmt.Errorf("no pcie devices found")
 		return false, err
 	}
@@ -1708,20 +1739,28 @@ func LinkTrain(cfg *pb.LinkTrain) (pass bool, _ error) {
 		if lt.Cfg.Parallel == nil || !lt.Cfg.GetParallel() {
 			wg.Wait()
 		}
-		wg.Add(1)
-		go func(lt *Linktest) {
-			defer wg.Done()
-			trainLoop(lt)
-		}(lt)
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			trainLoop(ctx, lt)
+		})
 	}
 	wg.Wait()
 
+	// Snapshot cancellation once so TestRunEnd and the return value cannot contradict each other.
+	ctxErr := ctx.Err()
+
 	// OCP TestRunEnd
-	testRunEnd.Status = ocppb.TestRunEnd_COMPLETE
-	testRunEnd.Result = ocppb.TestRunEnd_PASS
-	for _, lt := range Lts {
-		if !lt.Pass {
-			testRunEnd.Result = ocppb.TestRunEnd_FAIL
+	if ctxErr != nil {
+		testRunEnd.Status = ocppb.TestRunEnd_ERROR // Result remains NOT_APPLICABLE from ocpTestRunStart.
+	} else {
+		testRunEnd.Status = ocppb.TestRunEnd_COMPLETE
+		testRunEnd.Result = ocppb.TestRunEnd_PASS
+		for _, lt := range Lts {
+			if !lt.Pass {
+				testRunEnd.Result = ocppb.TestRunEnd_FAIL
+			}
 		}
 	}
 	runArti := &ocppb.TestRunArtifact{
@@ -1734,6 +1773,10 @@ func LinkTrain(cfg *pb.LinkTrain) (pass bool, _ error) {
 	ocpPipeLock.Lock()
 	ocpPipe.Close()
 	ocpPipeLock.Unlock()
+
+	if ctxErr != nil {
+		return false, ctxErr
+	}
 
 	for _, lt := range Lts {
 		if !lt.Pass {
@@ -1762,4 +1805,48 @@ func WriteResultPbtxt(outfn string) error {
 		return err
 	}
 	return nil
+}
+
+// RunWithSignalUnwind runs fn with a context canceled on SIGINT or SIGTERM.
+// On the first signal, signal notification stops immediately so a second signal
+// terminates the process right away via default disposition. When fn unwinds
+// and returns context.Canceled due to a caught signal, RunWithSignalUnwind logs
+// the error, calls flush if non-nil, resets the signal to SIG_DFL, and re-raises
+// it so callers observe WIFSIGNALED termination instead of a normal exit code.
+func RunWithSignalUnwind(flush func(), fn func(context.Context) error) error {
+	sigCh := make(chan os.Signal, 1)
+	signalNotify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
+	var caughtSig atomic.Int32
+	var sigWG sync.WaitGroup
+	sigWG.Go(func() {
+		select {
+		case s := <-sigCh:
+			signalStop(sigCh)
+			if sig, ok := s.(syscall.Signal); ok {
+				caughtSig.Store(int32(sig))
+			}
+			cancel()
+		case <-ctx.Done():
+		}
+	})
+	err := func() error {
+		defer func() {
+			signalStop(sigCh)
+			cancel()
+			sigWG.Wait()
+		}()
+		return fn(ctx)
+	}()
+	if sig := syscall.Signal(caughtSig.Load()); sig != 0 && errors.Is(err, context.Canceled) {
+		log.ErrorContext(ctx, err)
+		if flush != nil {
+			flush()
+		}
+		signalReset(sig)
+		if signalKill(os.Getpid(), sig) == nil {
+			time.Sleep(time.Second) // Let default signal disposition terminate the process.
+		}
+	}
+	return err
 }

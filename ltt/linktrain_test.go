@@ -15,14 +15,19 @@
 package linktrain
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -347,7 +352,7 @@ func TestLinkTrainRuns(t *testing.T) {
 			Cfg: &pb.LinkTrain{Parallel: proto.Bool(true)},
 		}}, nil
 	}
-	trainLoop = func(lt *Linktest) {
+	trainLoop = func(_ context.Context, lt *Linktest) {
 		trainLoopCalled = true
 		lt.Pass = true
 	}
@@ -3268,4 +3273,424 @@ func TestRetrainWithEQCachesSecPCIeCap(t *testing.T) {
 	if calls != 2 || eqWrites != 2 {
 		t.Errorf("calls=%d, eqWrites=%d, want 2, 2", calls, eqWrites)
 	}
+}
+
+func newOCPTestLink(t *testing.T) (*fakeSpeedStepLink, string) {
+	t.Helper()
+	ocpFile, err := os.CreateTemp(t.TempDir(), "ocp-*.jsonl")
+	if err != nil {
+		t.Fatalf("os.CreateTemp(): %v", err)
+	}
+	origPipe, origStart := ocpPipe, testRunStart
+	t.Cleanup(func() {
+		ocpPipe = origPipe
+		testRunStart = origStart
+		ocpFile.Close()
+	})
+	OcpInit(ocpFile, "test", "0", "test")
+	return newGen5FakeLink(t), ocpFile.Name()
+}
+
+func stubLinkTrainEnv(t *testing.T, links []*Linktest) {
+	t.Helper()
+	origScan := pciScanDevices
+	origValid := pciDevValid
+	origLinks := getLinks
+	origStart := ocpTestRunStart
+	origLts := Lts
+	origEnd := testRunEnd
+	t.Cleanup(func() {
+		pciScanDevices = origScan
+		pciDevValid = origValid
+		getLinks = origLinks
+		ocpTestRunStart = origStart
+		Lts = origLts
+		testRunEnd = origEnd
+	})
+	pciScanDevices = func() pci.Dev { return pci.Dev{} }
+	pciDevValid = func(pci.Dev) bool { return true }
+	getLinks = func(pci.Dev, *pb.LinkTrain) ([]*Linktest, error) { return links, nil }
+	ocpTestRunStart = func(*pb.LinkTrain) {
+		testRunEnd = &ocppb.TestRunEnd{
+			Status: ocppb.TestRunEnd_UNKNOWN,
+			Result: ocppb.TestRunEnd_NOT_APPLICABLE,
+		}
+	}
+}
+
+func speedStepRunCfg() *pb.LinkTrain {
+	return &pb.LinkTrain{
+		LinkTarget: &pb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+		Method:     pb.LinkTrain_M_SPEED_STEP,
+		SpeedStep:  &pb.LinkTrain_SpeedStepConfig{Speeds: []int32{3, 5}},
+	}
+}
+
+type parsedOCPArtifact struct {
+	TestStepArtifact struct {
+		Diagnosis struct {
+			Type    string
+			Verdict string
+		}
+		TestStepEnd struct {
+			Status string
+		}
+	}
+	TestRunArtifact struct {
+		TestRunEnd struct {
+			Status string
+			Result string
+		}
+	}
+}
+
+func parseOCPArtifacts(t *testing.T, path string) []parsedOCPArtifact {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q): %v", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil
+	}
+	var out []parsedOCPArtifact
+	for _, line := range strings.Split(trimmed, "\n") {
+		var a parsedOCPArtifact
+		if err := json.Unmarshal([]byte(line), &a); err != nil {
+			t.Fatalf("json.Unmarshal(%q): %v", line, err)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+const (
+	signalHelperEnv  = "LTT_SIGNAL_UNWIND_HELPER"
+	signalReadyEnv   = "LTT_SIGNAL_READY_FILE"
+	signalCleanupEnv = "LTT_SIGNAL_CLEANUP_FILE"
+	signalFlushedEnv = "LTT_SIGNAL_FLUSHED_FILE"
+)
+
+func TestRunWithSignalUnwindHelper(t *testing.T) {
+	if os.Getenv(signalHelperEnv) == "" {
+		return
+	}
+	readyPath := os.Getenv(signalReadyEnv)
+	cleanupPath := os.Getenv(signalCleanupEnv)
+	flushedPath := os.Getenv(signalFlushedEnv)
+
+	// Clear any test-harness SIGINT/SIGTERM handler so the subprocess matches
+	// a standalone binary starting with default signal dispositions.
+	signal.Reset(syscall.SIGINT, syscall.SIGTERM)
+
+	flush := func() {
+		_ = os.WriteFile(flushedPath, []byte("flushed"), 0644)
+	}
+	err := RunWithSignalUnwind(flush, func(ctx context.Context) error {
+		if err := os.WriteFile(readyPath, []byte("ready"), 0644); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		if err := os.WriteFile(cleanupPath, []byte("restored"), 0644); err != nil {
+			return err
+		}
+		return ctx.Err()
+	})
+	t.Fatalf("RunWithSignalUnwind unexpectedly returned: %v", err)
+}
+
+func TestRunWithSignalUnwind(t *testing.T) {
+	t.Run("normal return", func(t *testing.T) {
+		origNotify, origStop := signalNotify, signalStop
+		t.Cleanup(func() { signalNotify, signalStop = origNotify, origStop })
+		stopped, flushed := false, false
+		signalNotify = func(chan<- os.Signal, ...os.Signal) {}
+		signalStop = func(chan<- os.Signal) { stopped = true }
+		var gotCtx context.Context
+		if err := RunWithSignalUnwind(func() { flushed = true }, func(ctx context.Context) error {
+			gotCtx = ctx
+			return nil
+		}); err != nil {
+			t.Errorf("RunWithSignalUnwind(nil) = %v, want nil", err)
+		}
+		if flushed || !stopped || !errors.Is(gotCtx.Err(), context.Canceled) {
+			t.Errorf("flushed=%v stopped=%v ctx.Err=%v, want false, true, context.Canceled", flushed, stopped, gotCtx.Err())
+		}
+	})
+
+	t.Run("non-signal error propagates without re-raise", func(t *testing.T) {
+		for _, wantErr := range []error{errors.New("boom"), context.Canceled} {
+			if err := RunWithSignalUnwind(nil, func(context.Context) error { return wantErr }); !errors.Is(err, wantErr) {
+				t.Errorf("RunWithSignalUnwind(%v) = %v, want %v", wantErr, err, wantErr)
+			}
+		}
+	})
+
+	errOther := errors.New("other")
+	for _, tc := range []struct {
+		name, flushTag string
+		sig, wantSig   syscall.Signal
+		fnErr, wantErr error
+		wantEvents     []string
+	}{
+		{name: "SIGTERM with flush", sig: syscall.SIGTERM, flushTag: "flush", wantErr: context.Canceled, wantSig: syscall.SIGTERM, wantEvents: []string{"stop", "unwind", "stop", "flush", "reset", "kill"}},
+		{name: "SIGINT with nil flush", sig: syscall.SIGINT, wantErr: context.Canceled, wantSig: syscall.SIGINT, wantEvents: []string{"stop", "unwind", "stop", "reset", "kill"}},
+		{name: "non-canceled error skips reraise", sig: syscall.SIGTERM, flushTag: "flush", fnErr: errOther, wantErr: errOther, wantEvents: []string{"stop", "unwind", "stop"}},
+	} {
+		t.Run("in-process "+tc.name, func(t *testing.T) {
+			origNotify, origStop, origReset, origKill := signalNotify, signalStop, signalReset, signalKill
+			t.Cleanup(func() { signalNotify, signalStop, signalReset, signalKill = origNotify, origStop, origReset, origKill })
+			var ch chan<- os.Signal
+			var events []string
+			var gotNotify, gotReset []os.Signal
+			var gotPID int
+			var gotKillSig syscall.Signal
+			signalNotify = func(c chan<- os.Signal, sig ...os.Signal) { ch, gotNotify = c, sig }
+			signalStop = func(chan<- os.Signal) { events = append(events, "stop") }
+			signalReset = func(sig ...os.Signal) { gotReset = sig; events = append(events, "reset") }
+			signalKill = func(pid int, sig syscall.Signal) error {
+				gotPID, gotKillSig = pid, sig
+				events = append(events, "kill")
+				return errors.New("intercepted")
+			}
+			var flush func()
+			if tc.flushTag != "" {
+				flush = func() { events = append(events, tc.flushTag) }
+			}
+			err := RunWithSignalUnwind(flush, func(ctx context.Context) error {
+				ch <- tc.sig
+				<-ctx.Done()
+				events = append(events, "unwind")
+				if tc.fnErr != nil {
+					return tc.fnErr
+				}
+				return ctx.Err()
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("RunWithSignalUnwind() = %v, want %v", err, tc.wantErr)
+			}
+			if diff := cmp.Diff([]os.Signal{syscall.SIGINT, syscall.SIGTERM}, gotNotify); diff != "" {
+				t.Errorf("signalNotify sigs diff (-want +got):\n%s", diff)
+			}
+			if tc.wantSig != 0 && (gotPID != os.Getpid() || gotKillSig != tc.wantSig || !slices.Equal(gotReset, []os.Signal{tc.wantSig})) {
+				t.Errorf("reset=%v kill=(%d, %v), want [%v] (%d, %v)", gotReset, gotPID, gotKillSig, tc.wantSig, os.Getpid(), tc.wantSig)
+			}
+			if diff := cmp.Diff(tc.wantEvents, events); diff != "" {
+				t.Errorf("events diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{name: "SIGINT", sig: syscall.SIGINT},
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+	} {
+		t.Run("re-raises "+tc.name+" with WIFSIGNALED after unwind", func(t *testing.T) {
+			dir := t.TempDir()
+			readyPath, cleanupPath, flushedPath := filepath.Join(dir, "ready"), filepath.Join(dir, "cleanup"), filepath.Join(dir, "flushed")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRunWithSignalUnwindHelper$")
+			cmd.Env = append(os.Environ(),
+				signalHelperEnv+"=1",
+				signalReadyEnv+"="+readyPath,
+				signalCleanupEnv+"="+cleanupPath,
+				signalFlushedEnv+"="+flushedPath,
+			)
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("cmd.Start(): %v", err)
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for _, err := os.Stat(readyPath); err != nil; _, err = os.Stat(readyPath) {
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+					t.Fatalf("helper never created ready file %q", readyPath)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			if err := syscall.Kill(cmd.Process.Pid, tc.sig); err != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("syscall.Kill(%d, %v): %v", cmd.Process.Pid, tc.sig, err)
+			}
+
+			waitErr := cmd.Wait()
+			var exitErr *exec.ExitError
+			if !errors.As(waitErr, &exitErr) {
+				t.Fatalf("cmd.Wait() = %v, want *exec.ExitError", waitErr)
+			}
+			ws, ok := exitErr.Sys().(syscall.WaitStatus)
+			if !ok {
+				t.Fatalf("exitErr.Sys() = %T, want syscall.WaitStatus", exitErr.Sys())
+			}
+			if !ws.Signaled() || ws.Signal() != tc.sig {
+				t.Errorf("WaitStatus: Signaled=%v Signal=%v ExitStatus=%d, want Signaled=true Signal=%v",
+					ws.Signaled(), ws.Signal(), ws.ExitStatus(), tc.sig)
+			}
+			if got, err := os.ReadFile(cleanupPath); err != nil || string(got) != "restored" {
+				t.Errorf("cleanup file = (%q, %v), want (%q, nil)", string(got), err, "restored")
+			}
+			if gotFlush, err := os.ReadFile(flushedPath); err != nil || string(gotFlush) != "flushed" {
+				t.Errorf("flush file = (%q, %v), want (%q, nil)", string(gotFlush), err, "flushed")
+			}
+		})
+	}
+}
+
+func TestRunContextCancellation(t *testing.T) {
+	t.Run("pre-canceled ctx returns Canceled before pciScanDevices and ocpTestRunStart", func(t *testing.T) {
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		origScan, origStart := pciScanDevices, ocpTestRunStart
+		t.Cleanup(func() {
+			pciScanDevices = origScan
+			ocpTestRunStart = origStart
+		})
+		pciScanDevices = func() pci.Dev {
+			t.Error("pciScanDevices called on pre-canceled ctx")
+			return pci.Dev{}
+		}
+		ocpTestRunStart = func(*pb.LinkTrain) {
+			t.Error("ocpTestRunStart called on pre-canceled ctx")
+		}
+
+		pass, err := RunContext(canceled, speedStepRunCfg())
+		if pass || !errors.Is(err, context.Canceled) {
+			t.Errorf("RunContext(canceled) = (%v, %v), want (false, context.Canceled)", pass, err)
+		}
+	})
+
+	t.Run("mid-run cancel before failure emits ERROR/NOT_APPLICABLE without Diagnosis", func(t *testing.T) {
+		f, ocpPath := newOCPTestLink(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		origWrite := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) {
+			origWrite(d, a, v)
+			if a == fakeDspCap+pci.ExpLnkCtl && f.retrains == 2 {
+				cancel()
+			}
+		}
+
+		lt1 := newSpeedStepLinktest(3, 5)
+		lt1.Cfg.Iterations = 5
+		lt1.Cfg.Parallel = proto.Bool(false)
+		lt2 := newSpeedStepLinktest(3, 5)
+		lt2.Cfg.Iterations = 5
+		lt2.Cfg.Parallel = proto.Bool(false)
+		stubLinkTrainEnv(t, []*Linktest{lt1, lt2})
+
+		pass, err := RunContext(ctx, speedStepRunCfg())
+		if pass || !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunContext() = (%v, %v), want (false, context.Canceled)", pass, err)
+		}
+		if lt1.Cfg.GetPassCount() != 1 || lt2.Cfg.GetPassCount() != 0 {
+			t.Errorf("PassCount = (%d, %d), want (1, 0)", lt1.Cfg.GetPassCount(), lt2.Cfg.GetPassCount())
+		}
+
+		var stepErr, runErr bool
+		for _, a := range parseOCPArtifacts(t, ocpPath) {
+			if a.TestStepArtifact.Diagnosis.Type != "" || a.TestStepArtifact.Diagnosis.Verdict != "" {
+				t.Errorf("unexpected Diagnosis on clean cancel: %+v", a.TestStepArtifact.Diagnosis)
+			}
+			if r := a.TestRunArtifact.TestRunEnd.Result; r != "" && r != "NOT_APPLICABLE" {
+				t.Errorf("TestRunEnd.Result on cancel = %q, want empty or NOT_APPLICABLE", r)
+			}
+			stepErr = stepErr || a.TestStepArtifact.TestStepEnd.Status == "ERROR"
+			runErr = runErr || a.TestRunArtifact.TestRunEnd.Status == "ERROR"
+		}
+		if !stepErr || !runErr {
+			t.Errorf("OCP status: TestStepEnd_ERROR=%v TestRunEnd_ERROR=%v, want both true", stepErr, runErr)
+		}
+	})
+
+	t.Run("mid-run cancel after failure emits Diagnosis_FAIL with ERROR status", func(t *testing.T) {
+		f, ocpPath := newOCPTestLink(t)
+		f.refuse = map[uint16]bool{3: true}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		origWrite := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) {
+			origWrite(d, a, v)
+			if a == fakeDspCap+pci.ExpLnkCtl && f.retrains == 1 {
+				cancel()
+			}
+		}
+
+		lt := newSpeedStepLinktest(3, 5)
+		lt.Cfg.Iterations = 5
+		lt.Cfg.Continue = proto.Bool(true)
+		lt.Cfg.Parallel = proto.Bool(false)
+		stubLinkTrainEnv(t, []*Linktest{lt})
+
+		pass, err := RunContext(ctx, speedStepRunCfg())
+		if pass || !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunContext() = (%v, %v), want (false, context.Canceled)", pass, err)
+		}
+		if lt.Cfg.GetFailCount() != 1 {
+			t.Errorf("FailCount = %d, want 1", lt.Cfg.GetFailCount())
+		}
+
+		var gotFailDiag, stepErr, runErr bool
+		for _, a := range parseOCPArtifacts(t, ocpPath) {
+			if a.TestStepArtifact.Diagnosis.Type == "FAIL" && a.TestStepArtifact.Diagnosis.Verdict == "ltt-failed" {
+				gotFailDiag = true
+			}
+			stepErr = stepErr || a.TestStepArtifact.TestStepEnd.Status == "ERROR"
+			runErr = runErr || a.TestRunArtifact.TestRunEnd.Status == "ERROR"
+		}
+		if !gotFailDiag || !stepErr || !runErr {
+			t.Errorf("OCP cancel-after-fail: failDiag=%v stepErr=%v runErr=%v, want all true", gotFailDiag, stepErr, runErr)
+		}
+	})
+
+	t.Run("non-canceled passing run reports COMPLETE/PASS", func(t *testing.T) {
+		_, ocpPath := newOCPTestLink(t)
+		lt := newSpeedStepLinktest(3, 5)
+		lt.Cfg.Iterations = 1
+		lt.Cfg.Parallel = proto.Bool(false)
+		stubLinkTrainEnv(t, []*Linktest{lt})
+
+		pass, err := RunContext(t.Context(), speedStepRunCfg())
+		if !pass || err != nil || !lt.Pass {
+			t.Errorf("RunContext() = (%v, %v), lt.Pass=%v, want (true, nil), true", pass, err, lt.Pass)
+		}
+		if testRunEnd.GetStatus() != ocppb.TestRunEnd_COMPLETE || testRunEnd.GetResult() != ocppb.TestRunEnd_PASS {
+			t.Errorf("testRunEnd = %v, want COMPLETE/PASS", testRunEnd)
+		}
+		var runPass bool
+		for _, a := range parseOCPArtifacts(t, ocpPath) {
+			runPass = runPass || (a.TestRunArtifact.TestRunEnd.Status == "COMPLETE" && a.TestRunArtifact.TestRunEnd.Result == "PASS")
+		}
+		if !runPass {
+			t.Errorf("OCP output missing TestRunEnd COMPLETE/PASS")
+		}
+	})
+
+	t.Run("non-canceled training failure reports COMPLETE/FAIL", func(t *testing.T) {
+		f, _ := newOCPTestLink(t)
+		f.refuse = map[uint16]bool{3: true}
+
+		lt := newSpeedStepLinktest(3, 5)
+		lt.Cfg.Iterations = 2
+		lt.Cfg.Continue = proto.Bool(false)
+		lt.Cfg.Parallel = proto.Bool(false)
+		stubLinkTrainEnv(t, []*Linktest{lt})
+
+		pass, err := RunContext(t.Context(), speedStepRunCfg())
+		if pass || err != nil || lt.Pass {
+			t.Errorf("RunContext() = (%v, %v), lt.Pass=%v, want (false, nil), false", pass, err, lt.Pass)
+		}
+		if testRunEnd.GetStatus() != ocppb.TestRunEnd_COMPLETE || testRunEnd.GetResult() != ocppb.TestRunEnd_FAIL {
+			t.Errorf("testRunEnd = %v, want COMPLETE/FAIL", testRunEnd)
+		}
+	})
 }

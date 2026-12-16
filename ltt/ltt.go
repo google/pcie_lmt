@@ -16,6 +16,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -162,10 +163,14 @@ func main() {
 			version, fmt.Sprint(os.Args))
 	}
 
-	// Runs link training test.
+	// Runs link training test with cooperative SIGINT/SIGTERM unwind so deferred
+	// PCIe register restoration completes before re-raising the signal.
 	t := time.Now()
-	log.V(0).Infoln("Starting LinkTrain: t = ", t.String())
-	if _, err := lt.LinkTrain(cfg); err != nil {
+	if err := lt.RunWithSignalUnwind(func() { log.Flush() }, func(ctx context.Context) error {
+		log.V(0).InfoContext(ctx, "Starting LinkTrain: t = ", t.String())
+		_, err := lt.RunContext(ctx, cfg)
+		return err
+	}); err != nil {
 		log.Exit(err)
 	}
 	duration := time.Since(t)
