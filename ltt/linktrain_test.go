@@ -2249,6 +2249,18 @@ type fakeSpeedStepLink struct {
 	otherWrites       []int32 // Addresses of any other writes.
 	uspMidRetrain     int     // USP Link Status reads while the last DSP read showed Link Training.
 	lnkctl3MidRetrain int     // Link Control 3 writes while the last DSP read showed Link Training.
+
+	dspFlags       uint16   // DSP PCIe Capabilities Register (+0x02).
+	uspFlags       uint16   // USP PCIe Capabilities Register (+0x02).
+	dspDevCap2     uint32   // DSP Device Capabilities 2 Register (+0x24).
+	uspDevCap2     uint32   // USP Device Capabilities 2 Register (+0x24).
+	dspDevCtl2     uint16   // DSP Device Control 2 Register (+0x28).
+	uspDevCtl2     uint16   // USP Device Control 2 Register (+0x28).
+	dspDevCtl2RO   bool     // Ignores writes to DSP DevCtl2 (RO/rejected write).
+	uspDevCtl2RO   bool     // Ignores writes to USP DevCtl2 (RO/rejected write).
+	devCtl2Writes  []string // Ordered DevCtl2 writes ("DSP:XXXX" / "USP:XXXX").
+	pollDSPDevCtl2 []uint16 // DSP DevCtl2 observed while DSP LnkSta reports Link Training.
+	retrainDevCtl2 []string // "DSP:XXXX/USP:XXXX" observed on each Retrain Link write.
 }
 
 const (
@@ -2275,6 +2287,10 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 	}
 	pciReadLong = func(_ pci.Dev, addr int32) uint32 {
 		switch addr {
+		case fakeDspCap + pci.ExpDevCap2:
+			return f.dspDevCap2
+		case fakeUspCap + pci.ExpDevCap2:
+			return f.uspDevCap2
 		case fakeDspCap + pci.ExpLnkCap2:
 			return f.dspLnkCap2
 		case fakeUspCap + pci.ExpLnkCap2:
@@ -2288,6 +2304,14 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 	}
 	pciReadWord = func(_ pci.Dev, addr int32) uint16 {
 		switch addr {
+		case fakeDspCap + pci.ExpFlags:
+			return f.dspFlags
+		case fakeUspCap + pci.ExpFlags:
+			return f.uspFlags
+		case fakeDspCap + pci.ExpDevCtl2:
+			return f.dspDevCtl2
+		case fakeUspCap + pci.ExpDevCtl2:
+			return f.uspDevCtl2
 		case fakeDspCap + pci.ExpLnkCtl:
 			return f.lnkctl
 		case fakeDspCap + pci.ExpLnkCtl2:
@@ -2305,6 +2329,9 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			if len(f.queue) > 0 {
 				f.lastDspSta, f.queue = f.queue[0], f.queue[1:]
 			}
+			if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
+				f.pollDSPDevCtl2 = append(f.pollDSPDevCtl2, f.dspDevCtl2)
+			}
 			return f.lastDspSta
 		case fakeUspCap + pci.ExpLnkSta:
 			if f.lastDspSta&pci.ExpLnkStaTrain != 0 {
@@ -2319,6 +2346,16 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 	}
 	pciWriteWord = func(_ pci.Dev, addr int32, val uint16) {
 		switch addr {
+		case fakeDspCap + pci.ExpDevCtl2:
+			f.devCtl2Writes = append(f.devCtl2Writes, fmt.Sprintf("DSP:%04x", val))
+			if !f.dspDevCtl2RO {
+				f.dspDevCtl2 = val
+			}
+		case fakeUspCap + pci.ExpDevCtl2:
+			f.devCtl2Writes = append(f.devCtl2Writes, fmt.Sprintf("USP:%04x", val))
+			if !f.uspDevCtl2RO {
+				f.uspDevCtl2 = val
+			}
 		case fakeDspCap + pci.ExpLnkCtl2:
 			f.lnkctl2 = val
 			f.tlsWrites = append(f.tlsWrites, val)
@@ -2340,6 +2377,7 @@ func (f *fakeSpeedStepLink) install(t *testing.T) {
 			f.lnkctl = val &^ pci.ExpLnkCtlRetrain
 			f.retrains++
 			f.retrainEQ = append(f.retrainEQ, f.lnkctl3&pci.SecLnkCtl3PerformEQ != 0)
+			f.retrainDevCtl2 = append(f.retrainDevCtl2, fmt.Sprintf("%04x/%04x", f.dspDevCtl2, f.uspDevCtl2))
 			if f.dropOnRetrain {
 				f.down = true
 			}
@@ -3691,6 +3729,342 @@ func TestRunContextCancellation(t *testing.T) {
 		}
 		if testRunEnd.GetStatus() != ocppb.TestRunEnd_COMPLETE || testRunEnd.GetResult() != ocppb.TestRunEnd_FAIL {
 			t.Errorf("testRunEnd = %v, want COMPLETE/FAIL", testRunEnd)
+		}
+	})
+}
+
+func newCTOFakeLink(t *testing.T) (*fakeSpeedStepLink, string) {
+	t.Helper()
+	l, ocpPath := newOCPTestLink(t)
+	l.dspFlags = 0x0042
+	l.uspFlags = 0x0002
+	l.dspDevCap2 = 0x000f
+	l.uspDevCap2 = 0x0007
+	l.dspDevCtl2 = 0x0020
+	l.uspDevCtl2 = 0x1000
+	return l, ocpPath
+}
+
+func newCTOLT(iters int32, parallel bool) *Linktest {
+	lt := newSpeedStepLinktest(3, 5)
+	lt.Cfg.Iterations = iters
+	lt.Cfg.CompletionTimeout = pb.LinkTrain_CTO_MS260_TO_MS900
+	lt.Cfg.Parallel = proto.Bool(parallel)
+	return lt
+}
+
+func ctoSpeedStepCfg() *pb.LinkTrain {
+	cfg := speedStepRunCfg()
+	cfg.CompletionTimeout = pb.LinkTrain_CTO_MS260_TO_MS900
+	return cfg
+}
+
+func TestCompletionTimeoutValidation(t *testing.T) {
+	wantSpecs := map[pb.LinkTrain_CompletionTimeout]ctoSpec{
+		pb.LinkTrain_CTO_US50_TO_US100:    {regVal: 0x1, capBit: 0x1},
+		pb.LinkTrain_CTO_MS1_TO_MS10:      {regVal: 0x2, capBit: 0x1},
+		pb.LinkTrain_CTO_MS16_TO_MS55:     {regVal: 0x5, capBit: 0x2},
+		pb.LinkTrain_CTO_MS65_TO_MS210:    {regVal: 0x6, capBit: 0x2},
+		pb.LinkTrain_CTO_MS260_TO_MS900:   {regVal: 0x9, capBit: 0x4},
+		pb.LinkTrain_CTO_MS1000_TO_MS3500: {regVal: 0xa, capBit: 0x4},
+		pb.LinkTrain_CTO_S4_TO_S13:        {regVal: 0xd, capBit: 0x8},
+		pb.LinkTrain_CTO_S17_TO_S64:       {regVal: 0xe, capBit: 0x8},
+	}
+	for enum, want := range wantSpecs {
+		for _, m := range []pb.LinkTrain_Method{
+			pb.LinkTrain_M_RETRAIN_DEFAULT,
+			pb.LinkTrain_M_RETRAIN_WITH_EQ,
+			pb.LinkTrain_M_SPEED_STEP,
+		} {
+			got, has, err := validateCompletionTimeout(&pb.LinkTrain{Method: m, CompletionTimeout: enum})
+			if err != nil || !has || got != want {
+				t.Errorf("validateCompletionTimeout(%s, %s) = (%+v, %v, %v), want (%+v, true, nil)",
+					m, enum, got, has, err, want)
+			}
+		}
+	}
+	if _, has, err := validateCompletionTimeout(&pb.LinkTrain{Method: pb.LinkTrain_M_SBR}); err != nil || has {
+		t.Errorf("validateCompletionTimeout(UNSPECIFIED) = (_, %v, %v), want (false, nil)", has, err)
+	}
+	if _, _, err := validateCompletionTimeout(&pb.LinkTrain{
+		Method:            pb.LinkTrain_M_SPEED_STEP,
+		CompletionTimeout: 99,
+	}); err == nil || !strings.Contains(err.Error(), "unsupported completion_timeout") {
+		t.Errorf("unknown CTO enum: got %v", err)
+	}
+	for _, m := range []pb.LinkTrain_Method{pb.LinkTrain_M_SBR, pb.LinkTrain_M_REENABLE, pb.LinkTrain_Method(99)} {
+		_, _, err := validateCompletionTimeout(&pb.LinkTrain{
+			Method:            m,
+			CompletionTimeout: pb.LinkTrain_CTO_MS260_TO_MS900,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not supported with "+m.String()) {
+			t.Errorf("method %s: got %v, want not supported error", m, err)
+		}
+	}
+	var parsed pb.LinkTrain
+	if err := prototext.Unmarshal([]byte("completion_timeout: CTO_MS260_TO_MS900"), &parsed); err != nil ||
+		parsed.GetCompletionTimeout() != pb.LinkTrain_CTO_MS260_TO_MS900 {
+		t.Errorf("prototext.Unmarshal() = (%v, %v)", parsed.GetCompletionTimeout(), err)
+	}
+
+	rangeC := ctoSpecs[pb.LinkTrain_CTO_MS260_TO_MS900]
+	for _, tc := range []struct {
+		name    string
+		flags   uint16
+		devCap2 uint32
+		wantSub string
+	}{
+		{name: "valid ABCD", flags: 0x0002, devCap2: 0x000f},
+		{name: "valid BCD", flags: 0x0002, devCap2: 0x000e},
+		{name: "valid BC", flags: 0x0002, devCap2: 0x0006},
+		{name: "unsupported AB", flags: 0x0002, devCap2: 0x0003, wantSub: "does not support requested"},
+		{name: "non-programmable", flags: 0x0002, devCap2: 0x0000, wantSub: "does not support programmable"},
+		{name: "reserved 0x4", flags: 0x0002, devCap2: 0x0004, wantSub: "reserved DevCap2[3:0]=0x4"},
+		{name: "reserved 0x5", flags: 0x0002, devCap2: 0x0005, wantSub: "reserved DevCap2[3:0]=0x5"},
+		{name: "reserved 0x8", flags: 0x0002, devCap2: 0x0008, wantSub: "reserved DevCap2[3:0]=0x8"},
+		{name: "CapVer 1", flags: 0x0001, devCap2: 0x000f, wantSub: "version 1 < 2"},
+		{name: "unreachable flags", flags: 0xffff, devCap2: 0x000f, wantSub: "0xffff"},
+		{name: "unreachable DevCap2", flags: 0x0002, devCap2: 0xffffffff, wantSub: "0xffffffff"},
+	} {
+		(&fakeSpeedStepLink{dspFlags: tc.flags, dspDevCap2: tc.devCap2}).install(t)
+		err := validatePortCTO(pci.Dev{}, fakeDspCap, "DSP", rangeC)
+		if (tc.wantSub == "" && err != nil) || (tc.wantSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantSub))) {
+			t.Errorf("%s: validatePortCTO() = %v, want %q", tc.name, err, tc.wantSub)
+		}
+	}
+
+	origScan := pciScanDevices
+	t.Cleanup(func() { pciScanDevices = origScan })
+	pciScanDevices = func() pci.Dev {
+		t.Error("pciScanDevices called")
+		return pci.Dev{}
+	}
+	if _, err := LinkTrain(&pb.LinkTrain{
+		LinkTarget:        &pb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+		Method:            pb.LinkTrain_M_SBR,
+		CompletionTimeout: pb.LinkTrain_CTO_MS260_TO_MS900,
+	}); err == nil || !strings.Contains(err.Error(), "M_SBR") {
+		t.Errorf("LinkTrain(M_SBR) = %v, want M_SBR error", err)
+	}
+
+	t.Run("RunContext fails upfront on link 2 USP without mutating link 1", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		origLong, uspReads := pciReadLong, 0
+		pciReadLong = func(d pci.Dev, a int32) uint32 {
+			if a == fakeUspCap+pci.ExpDevCap2 {
+				uspReads++
+				if uspReads == 2 {
+					return 0x0003 // Link 2 USP supports Ranges A+B only; lacks Range C.
+				}
+			}
+			return origLong(d, a)
+		}
+		stubLinkTrainEnv(t, []*Linktest{newCTOLT(1, true), newCTOLT(1, true)})
+		if pass, err := RunContext(t.Context(), ctoSpeedStepCfg()); pass || err == nil ||
+			!strings.Contains(err.Error(), "does not support requested") {
+			t.Fatalf("RunContext() = (%v, %v), want DevCap2 range error", pass, err)
+		}
+		if len(f.devCtl2Writes) != 0 || f.retrains != 0 {
+			t.Errorf("mutated link 1 (writes=%v retrains=%d), want none", f.devCtl2Writes, f.retrains)
+		}
+	})
+}
+
+func TestCompletionTimeoutBracket(t *testing.T) {
+	t.Run("RMW preserves upper bits, restores LIFO, and skips noop/unspecified/zero-iter writes", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		lt := newCTOLT(2, false)
+		trainLoop(t.Context(), lt)
+		wantWrites := []string{"DSP:0029", "USP:1009", "USP:1000", "DSP:0020"}
+		if !lt.Pass || !slices.Equal(f.devCtl2Writes, wantWrites) {
+			t.Errorf("Pass=%v writes=%v, want true/%v", lt.Pass, f.devCtl2Writes, wantWrites)
+		}
+		if len(f.retrainDevCtl2) != 4 || slices.ContainsFunc(f.retrainDevCtl2, func(v string) bool { return v != "0029/1009" }) {
+			t.Errorf("DevCtl2 during retrain = %v, want 4x 0029/1009", f.retrainDevCtl2)
+		}
+		if orig, err := writeDevCtl2CTO(pci.Dev{}, fakeDspCap, "DSP", 0x0); err != nil || orig != 0x0 || len(f.devCtl2Writes) != 4 {
+			t.Errorf("noop writeDevCtl2CTO() = (%#x, %v) writes=%v", orig, err, f.devCtl2Writes)
+		}
+
+		f2, _ := newCTOFakeLink(t)
+		ltUnspecified := newSpeedStepLinktest(3, 5)
+		ltUnspecified.Cfg.Iterations = 1
+		trainLoop(t.Context(), ltUnspecified)
+		if !ltUnspecified.Pass || len(f2.devCtl2Writes) != 0 {
+			t.Errorf("CTO_UNSPECIFIED: Pass=%v writes=%v, want true/[]", ltUnspecified.Pass, f2.devCtl2Writes)
+		}
+
+		f3, _ := newCTOFakeLink(t)
+		trainLoop(t.Context(), newCTOLT(0, false))
+		if len(f3.devCtl2Writes) != 0 {
+			t.Errorf("iterations=0 writes=%v, want none", f3.devCtl2Writes)
+		}
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		f4, _ := newCTOFakeLink(t)
+		trainLoop(canceled, newCTOLT(2, false))
+		if len(f4.devCtl2Writes) != 0 {
+			t.Errorf("trainLoop(canceled) writes=%v, want none", f4.devCtl2Writes)
+		}
+	})
+
+	t.Run("verify mismatch and unreachable readbacks roll back safely", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		f.uspDevCtl2RO = true
+		lt := newCTOLT(1, false)
+		trainLoop(t.Context(), lt)
+		wantRO := []string{"DSP:0029", "USP:1009", "DSP:0020"}
+		if lt.Pass || lt.Cfg.GetFailCount() != 1 || f.retrains != 0 ||
+			f.dspDevCtl2 != 0x0020 || !slices.Equal(f.devCtl2Writes, wantRO) {
+			t.Errorf("USP RO: Pass=%v Fail=%d retrains=%d DSP=%#04x writes=%v",
+				lt.Pass, lt.Cfg.GetFailCount(), f.retrains, f.dspDevCtl2, f.devCtl2Writes)
+		}
+
+		fUnreachUSP, _ := newCTOFakeLink(t)
+		fUnreachUSP.uspDevCtl2 = 0xffff
+		if _, err := newCTOLT(1, false).applyCTO(t.Context(), ctoSpecs[pb.LinkTrain_CTO_MS260_TO_MS900]); err == nil ||
+			fUnreachUSP.dspDevCtl2 != 0x0020 || !slices.Equal(fUnreachUSP.devCtl2Writes, []string{"DSP:0029", "DSP:0020"}) {
+			t.Errorf("USP orig=0xffff: err=%v DSP=%#04x writes=%v", err, fUnreachUSP.dspDevCtl2, fUnreachUSP.devCtl2Writes)
+		}
+
+		fClamp, _ := newCTOFakeLink(t)
+		origWrite := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) {
+			if a == fakeDspCap+pci.ExpDevCtl2 && v == 0x0029 {
+				v = 0x0025 // Clamped readback neither target nor orig.
+			}
+			origWrite(d, a, v)
+		}
+		if _, err := writeDevCtl2CTO(pci.Dev{}, fakeDspCap, "DSP", 0x9); err == nil || fClamp.dspDevCtl2 != 0x0020 {
+			t.Errorf("DSP clamp: err=%v DSP=%#04x, want err and rollback to 0x0020", err, fClamp.dspDevCtl2)
+		}
+
+		fPostFF, _ := newCTOFakeLink(t)
+		origWriteFF := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) {
+			origWriteFF(d, a, v)
+			if a == fakeDspCap+pci.ExpDevCtl2 {
+				fPostFF.dspDevCtl2 = 0xffff // Device dropped right after write.
+			}
+		}
+		if _, err := writeDevCtl2CTO(pci.Dev{}, fakeDspCap, "DSP", 0x9); err == nil ||
+			!slices.Equal(fPostFF.devCtl2Writes, []string{"DSP:0029"}) {
+			t.Errorf("post-write 0xffff: err=%v writes=%v, want err and no rollback write", err, fPostFF.devCtl2Writes)
+		}
+	})
+
+	t.Run("restorePortCTO readback mismatch does not roll back to widened CTO", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		f.dspDevCtl2 = 0x0029
+		f.dspDevCtl2RO = true
+		newCTOLT(1, false).restorePortCTO(t.Context(), pci.Dev{}, fakeDspCap, "DSP", 0x0)
+		if !slices.Equal(f.devCtl2Writes, []string{"DSP:0020"}) {
+			t.Errorf("RO restore writes=%v, want single [DSP:0020] with no rollback", f.devCtl2Writes)
+		}
+	})
+
+	t.Run("restores LIFO on cancel, link-down, LT=1 poll, timeout, 0xffff LnkSta, and panic", func(t *testing.T) {
+		fCancel, _ := newCTOFakeLink(t)
+		ctxCancel, cancelRun := context.WithCancel(t.Context())
+		defer cancelRun()
+		origWriteC := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) {
+			origWriteC(d, a, v)
+			if a == fakeDspCap+pci.ExpLnkCtl && fCancel.retrains == 2 {
+				cancelRun()
+			}
+		}
+		ltCancel := newCTOLT(3, false)
+		trainLoop(ctxCancel, ltCancel)
+		if ltCancel.Cfg.GetPassCount() != 1 || !slices.Equal(fCancel.devCtl2Writes, []string{"DSP:0029", "USP:1009", "USP:1000", "DSP:0020"}) {
+			t.Errorf("mid-run cancel: PassCount=%d writes=%v", ltCancel.Cfg.GetPassCount(), fCancel.devCtl2Writes)
+		}
+
+		fDrop, _ := newCTOFakeLink(t)
+		fDrop.dropOnRetrain = true
+		trainLoop(t.Context(), newCTOLT(1, false))
+		if !slices.Equal(fDrop.devCtl2Writes, []string{"DSP:0029", "USP:1009", "DSP:0020"}) {
+			t.Errorf("DL_Active=0 writes=%v, want [DSP:0029 USP:1009 DSP:0020]", fDrop.devCtl2Writes)
+		}
+
+		fPoll, _ := newCTOFakeLink(t)
+		fPoll.dspDevCtl2 = 0x0029
+		fPoll.uspDevCtl2 = 0x1009
+		fPoll.queue = []uint16{pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, pci.ExpLnkStaDLActive | 5}
+		newCTOLT(1, false).restoreCTO(t.Context(), 0x0, 0x0)
+		if !slices.Equal(fPoll.devCtl2Writes, []string{"USP:1000", "DSP:0020"}) ||
+			!slices.Equal(fPoll.pollDSPDevCtl2, []uint16{0x0029}) {
+			t.Errorf("LT=1 poll: writes=%v pollDSP=%#04x", fPoll.devCtl2Writes, fPoll.pollDSPDevCtl2)
+		}
+
+		fPoll.queue = []uint16{pci.ExpLnkStaDLActive | 5, 0}
+		newCTOLT(1, false).restoreCTO(t.Context(), 0x0, 0x0)
+		lt0Left := len(fPoll.queue)
+		fPoll.dspDevCtl2 = 0xffff
+		fPoll.uspDevCtl2 = 0x1009
+		fPoll.queue = []uint16{0xffff, pci.ExpLnkStaDLActive | 5}
+		newCTOLT(1, false).restoreCTO(t.Context(), 0x0, 0x0)
+		if lt0Left != 1 || fPoll.uspDevCtl2 != 0x1009 || len(fPoll.queue) != 1 || len(fPoll.devCtl2Writes) != 2 {
+			t.Errorf("no-poll/0xffff: lt0Left=%d USP=%#04x queue=%#04x writes=%v",
+				lt0Left, fPoll.uspDevCtl2, fPoll.queue, fPoll.devCtl2Writes)
+		}
+
+		fTimeout, _ := newCTOFakeLink(t)
+		fTimeout.dspDevCtl2 = 0x0029
+		fTimeout.uspDevCtl2 = 0x1009
+		origRead := pciReadWord
+		pciReadWord = func(d pci.Dev, a int32) uint16 {
+			if a == fakeDspCap+pci.ExpLnkSta {
+				return pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5
+			}
+			return origRead(d, a)
+		}
+		ltTimeout := newCTOLT(1, false)
+		ltTimeout.linkStatusPollInterval = time.Millisecond
+		ltTimeout.linkUpTimeout = 5 * time.Millisecond
+		ltTimeout.restoreCTO(t.Context(), 0x0, 0x0)
+		if !slices.Equal(fTimeout.devCtl2Writes, []string{"DSP:0020"}) || fTimeout.uspDevCtl2 != 0x1009 {
+			t.Errorf("pollNotTraining timeout: writes=%v USP=%#04x, want [DSP:0020]/0x1009",
+				fTimeout.devCtl2Writes, fTimeout.uspDevCtl2)
+		}
+
+		fPanic, _ := newCTOFakeLink(t)
+		origWriteP := pciWriteWord
+		pciWriteWord = func(d pci.Dev, a int32, v uint16) {
+			if a == fakeDspCap+pci.ExpLnkCtl {
+				panic("simulated training panic")
+			}
+			origWriteP(d, a, v)
+		}
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			trainLoop(t.Context(), newCTOLT(1, false))
+		}()
+		if recovered == nil || fPanic.dspDevCtl2 != 0x0020 || fPanic.uspDevCtl2 != 0x1000 {
+			t.Errorf("panic unwind: recovered=%v DSP=%#04x USP=%#04x, want panic and restored DevCtl2",
+				recovered, fPanic.dspDevCtl2, fPanic.uspDevCtl2)
+		}
+	})
+
+	t.Run("nests inside recover_pcie_cap_ctrl_regs without capturing override", func(t *testing.T) {
+		f, _ := newCTOFakeLink(t)
+		lt := newCTOLT(1, false)
+		lt.Cfg.RecoverPcieCapCtrlRegs = true
+		if err := extendLinkTrainFields(lt.Usp, lt.Cfg, lt.uspPCIeCapOffset); err != nil {
+			t.Fatalf("extendLinkTrainFields(): %v", err)
+		}
+		lt.recs = filterFields(lt.Cfg.GetField(), pb.LinkTrain_PciConfigField_S_RECOVER)
+		trainLoop(t.Context(), lt)
+		wantWrites := []string{"DSP:0029", "USP:1009", "USP:1000", "DSP:0020", "USP:1000"}
+		if !lt.Pass || !slices.Equal(f.devCtl2Writes, wantWrites) {
+			t.Errorf("Pass=%v writes=%v, want true/%v", lt.Pass, f.devCtl2Writes, wantWrites)
+		}
+		if !slices.ContainsFunc(lt.recs, func(r *pb.LinkTrain_PciConfigField) bool {
+			return r.GetName() == "PcieDeviceControl2" && r.GetVal() == 0x1000
+		}) {
+			t.Errorf("lt.recs missing original PcieDeviceControl2=0x1000: %v", lt.recs)
 		}
 	})
 }

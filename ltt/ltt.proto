@@ -145,6 +145,31 @@ message LinkTrain {
 
   optional SpeedStepConfig speed_step = 21;
 
+  // Completion Timeout Value programmed into DevCtl2[3:0] (PCIe 6.4 Sec.
+  // 7.5.3.16) on the matched USP Function 0 and its DSP for the duration of
+  // link training. Both ports must implement PCIe Capability Version >= 2 and
+  // advertise the requested range in DevCap2[3:0] (Sec. 7.5.3.15), or the test
+  // fails before mutating any port. Supported with M_RETRAIN_DEFAULT,
+  // M_RETRAIN_WITH_EQ, and M_SPEED_STEP (rejected on M_SBR and M_REENABLE,
+  // which reset the USP). Restored on exit, error, and SIGINT/SIGTERM.
+  //
+  // Scope: DevCtl2 is per-Function, so only USP Function 0 and its DSP are
+  // updated; standalone ltt with parallel: true does not wave-schedule nested
+  // switch+endpoint trees.
+  enum CompletionTimeout {
+    CTO_UNSPECIFIED = 0;     // No-op; preserve hardware DevCtl2[3:0].
+    CTO_US50_TO_US100 = 1;   // Range A (0x1): 50 us to 100 us.
+    CTO_MS1_TO_MS10 = 2;     // Range A (0x2): 1 ms to 10 ms.
+    CTO_MS16_TO_MS55 = 3;    // Range B (0x5): 16 ms to 55 ms (40-55 ms @FLIT).
+    CTO_MS65_TO_MS210 = 4;   // Range B (0x6): 65 ms to 210 ms.
+    CTO_MS260_TO_MS900 = 5;  // Range C (0x9): 260 ms to 900 ms.
+    CTO_MS1000_TO_MS3500 = 6;  // Range C (0xA): 1 s to 3.5 s.
+    CTO_S4_TO_S13 = 7;         // Range D (0xD): 4 s to 13 s.
+    CTO_S17_TO_S64 = 8;        // Range D (0xE): 17 s to 64 s.
+  }
+
+  CompletionTimeout completion_timeout = 22;
+
   // Wait time per training iteration in ms, normally 100ms for all methods.
   uint32 training_wait_ms = 11;
 

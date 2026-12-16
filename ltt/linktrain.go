@@ -66,6 +66,11 @@ const (
 	// minEQSpeed is the lowest Target Link Speed (8.0 GT/s) that supports Link Equalization.
 	minEQSpeed = uint16(3)
 
+	// Completion Timeout (DevCap2/DevCtl2) constants per PCIe 6.4 Sec. 7.5.3.15-16.
+	pcieCapMinVerDevCtl2 = uint16(2)
+	// Valid DevCap2[3:0] encodings per PCIe 6.4 Table 7-33 (bits 0x0..0x3, 0x6..0x7, 0xe..0xf; all others are Reserved).
+	validDevCap2CTOMask = uint16(0b1100_0000_1100_1111)
+
 	// PCIe extended capability traversal constants.
 
 	// PcieExtCapStart is the starting offset of the PCIe Extended Capabilities in Config Space.
@@ -974,6 +979,156 @@ func speedStepTimeout(cfg *pb.LinkTrain) time.Duration {
 	return defaultSpeedStepTimeout
 }
 
+// ctoSpec maps a proto CompletionTimeout enum to its DevCtl2[3:0] encoding and
+// required DevCap2[3:0] range bit (PCIe 6.4 Sec. 7.5.3.15-16).
+type ctoSpec struct {
+	regVal uint16
+	capBit uint32
+}
+
+var ctoSpecs = map[pb.LinkTrain_CompletionTimeout]ctoSpec{
+	pb.LinkTrain_CTO_US50_TO_US100:    {regVal: 0x1, capBit: 1 << 0}, // Range A
+	pb.LinkTrain_CTO_MS1_TO_MS10:      {regVal: 0x2, capBit: 1 << 0}, // Range A
+	pb.LinkTrain_CTO_MS16_TO_MS55:     {regVal: 0x5, capBit: 1 << 1}, // Range B
+	pb.LinkTrain_CTO_MS65_TO_MS210:    {regVal: 0x6, capBit: 1 << 1}, // Range B
+	pb.LinkTrain_CTO_MS260_TO_MS900:   {regVal: 0x9, capBit: 1 << 2}, // Range C
+	pb.LinkTrain_CTO_MS1000_TO_MS3500: {regVal: 0xa, capBit: 1 << 2}, // Range C
+	pb.LinkTrain_CTO_S4_TO_S13:        {regVal: 0xd, capBit: 1 << 3}, // Range D
+	pb.LinkTrain_CTO_S17_TO_S64:       {regVal: 0xe, capBit: 1 << 3}, // Range D
+}
+
+// validateCompletionTimeout validates cfg.GetCompletionTimeout() and method compatibility.
+func validateCompletionTimeout(cfg *pb.LinkTrain) (ctoSpec, bool, error) {
+	cto := cfg.GetCompletionTimeout()
+	if cto == pb.LinkTrain_CTO_UNSPECIFIED {
+		return ctoSpec{}, false, nil
+	}
+	spec, ok := ctoSpecs[cto]
+	if !ok {
+		return ctoSpec{}, false, fmt.Errorf("unsupported completion_timeout value %v", cto)
+	}
+	switch m := cfg.GetMethod(); m {
+	case pb.LinkTrain_M_RETRAIN_DEFAULT, pb.LinkTrain_M_RETRAIN_WITH_EQ, pb.LinkTrain_M_SPEED_STEP:
+		return spec, true, nil
+	default:
+		return ctoSpec{}, false, fmt.Errorf("completion_timeout %s is not supported with %s", cto, m)
+	}
+}
+
+// validatePortCTO verifies PCIe CapVer >= 2 and valid DevCap2[3:0] range support.
+func validatePortCTO(dev pci.Dev, capOffset int32, role string, spec ctoSpec) error {
+	flags := pciReadWord(dev, capOffset+pci.ExpFlags)
+	if isUnreachableWord(flags) {
+		return fmt.Errorf("%s %s PCIe Capabilities register read 0x%04x", role, devBDF(dev), flags)
+	}
+	if ver := flags & pci.ExpFlagsVersMask; ver < pcieCapMinVerDevCtl2 {
+		return fmt.Errorf("%s %s PCIe Capability version %d < %d; DevCtl2 unavailable", role, devBDF(dev), ver, pcieCapMinVerDevCtl2)
+	}
+	devCap2 := pciReadLong(dev, capOffset+pci.ExpDevCap2)
+	if devCap2 == 0xffffffff {
+		return fmt.Errorf("%s %s DevCap2 read 0x%08x", role, devBDF(dev), devCap2)
+	}
+	ranges := devCap2 & pci.ExpDevCap2CTOMask
+	if ranges == 0 {
+		return fmt.Errorf("%s %s does not support programmable Completion Timeout (DevCap2[3:0]=0x0)", role, devBDF(dev))
+	}
+	if validDevCap2CTOMask&(1<<ranges) == 0 {
+		return fmt.Errorf("%s %s reports reserved DevCap2[3:0]=0x%x", role, devBDF(dev), ranges)
+	}
+	if ranges&spec.capBit == 0 {
+		return fmt.Errorf("%s %s does not support requested Completion Timeout range bit 0x%x (DevCap2[3:0]=0x%x)", role, devBDF(dev), spec.capBit, ranges)
+	}
+	return nil
+}
+
+func validateLinksCTO(links []*Linktest, spec ctoSpec) error {
+	for _, lt := range links {
+		if err := validatePortCTO(lt.Dsp, lt.dspPCIeCapOffset, "DSP", spec); err != nil {
+			return err
+		}
+		if err := validatePortCTO(lt.Usp, lt.uspPCIeCapOffset, "USP", spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeDevCtl2CTO RMWs DevCtl2[3:0] preserving [15:4] and verifies hardware readback.
+func writeDevCtl2CTO(dev pci.Dev, capOffset int32, role string, wantCTO uint16) (uint16, error) {
+	addr := capOffset + pci.ExpDevCtl2
+	orig := pciReadWord(dev, addr)
+	if isUnreachableWord(orig) {
+		return 0, fmt.Errorf("%s %s DevCtl2 read 0x%04x", role, devBDF(dev), orig)
+	}
+	origCTO := orig & pci.ExpDevCtl2CTOMask
+	want := wantCTO & pci.ExpDevCtl2CTOMask
+	if origCTO == want {
+		return origCTO, nil
+	}
+	pciWriteWord(dev, addr, (orig&^pci.ExpDevCtl2CTOMask)|want)
+	got := pciReadWord(dev, addr)
+	if isUnreachableWord(got) || got&pci.ExpDevCtl2CTOMask != want {
+		if !isUnreachableWord(got) && got&pci.ExpDevCtl2CTOMask != origCTO {
+			pciWriteWord(dev, addr, (got&^pci.ExpDevCtl2CTOMask)|origCTO)
+		}
+		return origCTO, fmt.Errorf("%s %s DevCtl2[3:0] readback 0x%x, want 0x%x (DevCtl2=0x%04x)", role, devBDF(dev), got&pci.ExpDevCtl2CTOMask, want, got)
+	}
+	return origCTO, nil
+}
+
+func (lt *Linktest) restorePortCTO(ctx context.Context, dev pci.Dev, capOffset int32, role string, origCTO uint16) {
+	addr := capOffset + pci.ExpDevCtl2
+	cur := pciReadWord(dev, addr)
+	if isUnreachableWord(cur) {
+		log.WarningContextf(ctx, "BDF:[%s]: Skipping %s DevCtl2[3:0] restore: read 0x%04x", lt.Cfg.GetUspBdf(), role, cur)
+		return
+	}
+	origNibble := origCTO & pci.ExpDevCtl2CTOMask
+	if want := (cur &^ pci.ExpDevCtl2CTOMask) | origNibble; cur != want {
+		pciWriteWord(dev, addr, want)
+		got := pciReadWord(dev, addr)
+		if isUnreachableWord(got) || got&pci.ExpDevCtl2CTOMask != origNibble {
+			log.WarningContextf(ctx, "BDF:[%s]: %s DevCtl2[3:0] restore readback 0x%x, want 0x%x (DevCtl2=0x%04x)",
+				lt.Cfg.GetUspBdf(), role, got&pci.ExpDevCtl2CTOMask, origNibble, got)
+			return
+		}
+	}
+	log.V(1).InfoContextf(ctx, "BDF:[%s]: Restored %s DevCtl2[3:0]=0x%x", lt.Cfg.GetUspBdf(), role, origNibble)
+}
+
+func (lt *Linktest) restoreCTO(ctx context.Context, dspOrig, uspOrig uint16) {
+	defer lt.restorePortCTO(ctx, lt.Dsp, lt.dspPCIeCapOffset, "DSP", dspOrig)
+	dspLnkSta := pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
+	if !isUnreachableWord(dspLnkSta) && dspLnkSta&pci.ExpLnkStaTrain != 0 {
+		if err := lt.pollNotTraining(); err != nil {
+			log.WarningContextf(ctx, "BDF:[%s]: Skipping USP DevCtl2[3:0] restore: %v", lt.Cfg.GetUspBdf(), err)
+			return
+		}
+		dspLnkSta = pciReadWord(lt.Dsp, lt.dspPCIeCapOffset+pci.ExpLnkSta)
+	}
+	if isUnreachableWord(dspLnkSta) || dspLnkSta&pci.ExpLnkStaDLActive == 0 || dspLnkSta&pci.ExpLnkStaTrain != 0 {
+		log.WarningContextf(ctx, "BDF:[%s]: Skipping USP DevCtl2[3:0] restore: link not ready (DSP LnkSta=0x%04x)", lt.Cfg.GetUspBdf(), dspLnkSta)
+		return
+	}
+	lt.restorePortCTO(ctx, lt.Usp, lt.uspPCIeCapOffset, "USP", uspOrig)
+}
+
+// applyCTO writes spec.regVal to DevCtl2[3:0] on DSP then USP and returns an idempotent
+// restore callback. If USP write/verify fails, DSP is rolled back immediately.
+func (lt *Linktest) applyCTO(ctx context.Context, spec ctoSpec) (func(), error) {
+	dspOrig, err := writeDevCtl2CTO(lt.Dsp, lt.dspPCIeCapOffset, "DSP", spec.regVal)
+	if err != nil {
+		return func() {}, err
+	}
+	uspOrig, err := writeDevCtl2CTO(lt.Usp, lt.uspPCIeCapOffset, "USP", spec.regVal)
+	if err != nil {
+		lt.restorePortCTO(ctx, lt.Dsp, lt.dspPCIeCapOffset, "DSP", dspOrig)
+		return func() {}, err
+	}
+	log.V(1).InfoContextf(ctx, "BDF:[%s]: Set DevCtl2[3:0]=0x%x (orig DSP=0x%x, USP=0x%x)", lt.Cfg.GetUspBdf(), spec.regVal, dspOrig, uspOrig)
+	return sync.OnceFunc(func() { lt.restoreCTO(ctx, dspOrig, uspOrig) }), nil
+}
+
 // OverrideUSPBDFs replaces the USP BDF filter of cfg with bdfs, e.g. from a
 // command line flag.
 //
@@ -1302,7 +1457,7 @@ func (lt *Linktest) log() {
 		case pb.LinkTrain_PciConfigField_UINT8:
 			v = uint32(pci.ReadByte(usp, int32(f.GetAddr())))
 		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pci.ReadWord(usp, int32(f.GetAddr())))
+			v = uint32(pciReadWord(usp, int32(f.GetAddr())))
 		case pb.LinkTrain_PciConfigField_UINT32:
 			v = uint32(pci.ReadLong(usp, int32(f.GetAddr())))
 		}
@@ -1321,7 +1476,7 @@ func (lt *Linktest) record() {
 		case pb.LinkTrain_PciConfigField_UINT8:
 			v = uint32(pci.ReadByte(usp, int32(f.GetAddr())))
 		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pci.ReadWord(usp, int32(f.GetAddr())))
+			v = uint32(pciReadWord(usp, int32(f.GetAddr())))
 		case pb.LinkTrain_PciConfigField_UINT32:
 			v = uint32(pci.ReadLong(usp, int32(f.GetAddr())))
 		}
@@ -1340,7 +1495,7 @@ func (lt *Linktest) restore() {
 		case pb.LinkTrain_PciConfigField_UINT8:
 			v = uint32(pci.ReadByte(usp, int32(f.GetAddr()))) & (0xff ^ f.GetMask())
 		case pb.LinkTrain_PciConfigField_UINT16:
-			v = uint32(pci.ReadWord(usp, int32(f.GetAddr()))) & (0xffff ^ f.GetMask())
+			v = uint32(pciReadWord(usp, int32(f.GetAddr()))) & (0xffff ^ f.GetMask())
 		case pb.LinkTrain_PciConfigField_UINT32:
 			v = uint32(pci.ReadLong(usp, int32(f.GetAddr()))) & (0xffffffff ^ f.GetMask())
 		}
@@ -1349,7 +1504,7 @@ func (lt *Linktest) restore() {
 		case pb.LinkTrain_PciConfigField_UINT8:
 			pci.WriteByte(usp, int32(f.GetAddr()), uint8(v))
 		case pb.LinkTrain_PciConfigField_UINT16:
-			pci.WriteWord(usp, int32(f.GetAddr()), uint16(v))
+			pciWriteWord(usp, int32(f.GetAddr()), uint16(v))
 		case pb.LinkTrain_PciConfigField_UINT32:
 			pci.WriteLong(usp, int32(f.GetAddr()), uint32(v))
 		}
@@ -1482,13 +1637,25 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 		return
 	}
 
+	// Apply optional Completion Timeout override strictly after lt.record() and
+	// restore it explicitly right after the loop (with defer as panic backstop)
+	// before lt.restore().
+	restoreCTO := func() {}
+	var ctoErr error
+	if cto, hasCTO, err := validateCompletionTimeout(cfg); err != nil {
+		ctoErr = err
+	} else if hasCTO && itr > 0 && ctx.Err() == nil {
+		restoreCTO, ctoErr = lt.applyCTO(ctx, cto)
+	}
+	defer restoreCTO()
+
 	// Set on the iteration that finds the device off the bus, which is always the last iteration
 	// to run since the loop breaks as soon as it is set. It decides the verdict: a run whose only
 	// failure was an unresponsive device has not demonstrated a link defect, so it must not be
 	// reported as one.
 	deviceUnresponsive := false
 
-	for i := 0; i < itr; i++ {
+	for i := 0; i < itr && ctoErr == nil; i++ {
 		if ctx.Err() != nil {
 			log.WarningContextf(ctx, "BDF:[%s]: Link training cancelled before iteration %d of %d: %v", cfg.GetUspBdf(), i, itr, ctx.Err())
 			break
@@ -1556,11 +1723,19 @@ var trainLoop = func(ctx context.Context, lt *Linktest) {
 			cfg.GetUspBdf(), i, cfg.GetPassCount(), cfg.GetFailCount(), iterationDuration, trainErr)
 	}
 
+	restoreCTO()
+
 	// Snapshot cancellation once so Diagnosis and TestStepEnd cannot contradict each other.
 	canceled := ctx.Err() != nil
 	emitDiag := true
 	// Logs at the end if no failure.
-	if canceled && cfg.GetFailCount() == 0 {
+	if ctoErr != nil {
+		log.ErrorContextf(ctx, "BDF:[%s]: Completion Timeout override failed: %v", cfg.GetUspBdf(), ctoErr)
+		cfg.FailCount = proto.Int32(cfg.GetFailCount() + 1)
+		diag.Type = ocppb.Diagnosis_FAIL
+		diag.Verdict = "ltt-failed"
+		diag.Message = fmt.Sprintf("%s failed to configure Completion Timeout: %v", lt.hwinfo, ctoErr)
+	} else if canceled && cfg.GetFailCount() == 0 {
 		emitDiag = false // Avoid emitting an unmapped verdict on cancel.
 	} else if cfg.GetFailCount() == 0 && cfg.GetPassCount() > 0 {
 		lt.log()
@@ -1704,14 +1879,16 @@ func RunContext(ctx context.Context, cfg *pb.LinkTrain) (pass bool, _ error) {
 	if err := validateSpeedSteps(cfg); err != nil {
 		return false, err
 	}
+	cto, hasCTO, err := validateCompletionTimeout(cfg)
+	if err != nil {
+		return false, err
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
 	pci.Init()
 	defer pci.Cleanup()
-
-	var err error
 
 	// Gets a list of PCI devices.
 	devs := pciScanDevices()
@@ -1727,6 +1904,12 @@ func RunContext(ctx context.Context, cfg *pb.LinkTrain) (pass bool, _ error) {
 	if len(Lts) == 0 {
 		err = fmt.Errorf("no downstream device matches the proto spec")
 		return false, err
+	}
+
+	if hasCTO {
+		if err := validateLinksCTO(Lts, cto); err != nil {
+			return false, err
+		}
 	}
 
 	// Starts OCP TestRun
