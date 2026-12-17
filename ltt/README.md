@@ -21,16 +21,15 @@ proto also includes the number of link training iterations and pass/fail counts.
 
 ## Build and Run Commands:
 ```shell
-# Not yet ported to the bzlmod required by bazel v8.0.1
-# So build with v7.5.0 by using bazelisk
+# Bazelisk uses the Bazel version pinned in .bazelversion.
 sudo npm install -g @bazel/bazelisk
 
-USE_BAZEL_VERSION=7.5.0 bazelisk build -c opt ltt:ltt
+bazelisk build -c opt ltt:ltt
 
-USE_BAZEL_VERSION=7.5.0 bazelisk build -c opt ltt:ltt \
+bazelisk build -c opt ltt:ltt \
   --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64  # ARM support
 
-USE_BAZEL_VERSION=7.5.0 bazelisk run -c opt ltt:ltt -- -h
+bazelisk run -c opt ltt:ltt -- -h
 
 bazel-bin/ltt/ltt_/ltt \
   -cfgpb=ltt/example_ltt.pbtxt \

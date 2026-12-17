@@ -90,8 +90,8 @@ bazel-bin/lmt_/lmt \
 
 ## Bazel Compatibility
 
-This project is pure Go and builds with Bzlmod (tested with **Bazel 7.5.0** in
-CI via `USE_BAZEL_VERSION`). ARM64 cross-compilation uses
+This project is pure Go and builds with Bzlmod. CI and Bazelisk use the Bazel
+version pinned in [`.bazelversion`](.bazelversion). ARM64 cross-compilation uses
 `--platforms=@io_bazel_rules_go//go/toolchain:linux_arm64` and does not require
 a C/C++ cross-toolchain.
 
