@@ -35,17 +35,37 @@ jobs:
   build-and-test:
     name: build-and-test
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
+      # Only push runs save caches; pull_request runs restore the caches saved on
+      # their base branch.
+      - name: Set up Bazel caches
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}
+          repository-cache: true
+          cache-save: ${{ github.event_name != 'pull_request' }}
+          cache-version: ${{ hashFiles('.bazelversion', '.bazelrc') }}
+
       - name: Build targets
-        run: bazel build //:lmt //ltt:ltt
+        run: bazel build //:lmt //ltt:ltt 2>&1 | tee -a "$RUNNER_TEMP/bazel.log"
 
       - name: Run unit tests
-        run: bazel test --test_output=errors //...
+        run: bazel test --test_output=errors //... 2>&1 | tee -a "$RUNNER_TEMP/bazel.log"
 
       - name: Build targets (linux_arm64 cross-compile)
-        run: bazel build --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64 //:lmt //ltt:ltt
+        run: bazel build --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64 //:lmt //ltt:ltt 2>&1 | tee -a "$RUNNER_TEMP/bazel.log"
+
+      # Bazel's "N processes: ... disk cache hit ..." lines show cache hits and
+      # misses in the job summary.
+      - name: Summarize Bazel cache hits
+        if: always()
+        run: grep -h 'processes:' "$RUNNER_TEMP/bazel.log" >> "$GITHUB_STEP_SUMMARY" || true
