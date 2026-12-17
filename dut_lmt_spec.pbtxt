@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # proto-file: lmt.proto
-# proto-message: LinkMargin
+# proto-message: lmt_proto.LinkMargin
 
 link_target {
   usp_vendor_id: 0x1000

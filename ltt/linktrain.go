@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package linktrain is a PCIe link Training Test
-// This test conducts repeated PCIe link reset on specified End Points,
+// Package linktrain is a PCIe link Training Test.
+// This test repeatedly retrains or resets the PCIe links selected by link_target,
 // and checks/logs specified PCI config registers.
-// The upstream port (USP) and config registers are specified in a linktrain.proto
-// The results are also logged as a linktrain.proto per USP.
-// Currently this test only supports Secondary Bus Reset (Hot Reset).
-// Package pciutils is used for PCI configuration space access.
+// The links and config registers are specified in a LinkTrain message (ltt.proto).
+// The results are also logged as a LinkTrain message per link.
+// LinkTrain.method selects Link Retrain (default), Link Retrain with equalization, Secondary
+// Bus Reset (Hot Reset), link disable/re-enable, or Target Link Speed stepping.
+// PCI configuration space is accessed through package pciutils.
 package linktrain
 
 import (
@@ -90,7 +91,7 @@ const (
 )
 
 var (
-	// ocpPipe points to the ocp artifact streaming pipe shared by all lm go routines.
+	// ocpPipe points to the ocp artifact streaming pipe shared by all link goroutines.
 	ocpPipe     *os.File
 	ocpPipeLock sync.Mutex
 	// seqNum is a shared monotonically increasing counter for determining if any artifact is lost.
@@ -104,7 +105,7 @@ var (
 	cfgfn string
 	// Lts is link training test results
 	Lts []*Linktest
-	// Teardownwait is the wait time before restarting the link training.
+	// Teardownwait is how long M_SBR keeps the Secondary Bus Reset bit set before clearing it.
 	// The default 200ms is used by the AMDXIO tool.
 	Teardownwait = 200 * time.Millisecond
 
@@ -128,7 +129,7 @@ func OcpInit(f *os.File, name string, version string, cmdline string) {
 	seqNum.Store(int32(0)) // 0  because of the atomicity of the counter.Add(1)
 }
 
-// outputArtifact streams artiOut to the OcpPipe.
+// outputArtifact streams artiOut to ocpPipe, the file passed to OcpInit.
 func outputArtifact(artiOut *ocppb.OutputArtifact) {
 	artiOut.SequenceNumber = int32(seqNum.Add(1))
 	artiOut.Timestamp = timestamppb.Now()
@@ -888,7 +889,7 @@ var getSriovCapOffset = func(dev pci.Dev) (int32, error) {
 	return getPCIeExtCapOffset(dev, pci.ExtCapIDSRIOV)
 }
 
-// ReadLinkTrainProto reads in the linktrain.proto in text format.
+// ReadLinkTrainProto reads a LinkTrain message (ltt.proto) in text format from fn.
 func ReadLinkTrainProto(fn string) (*pb.LinkTrain, error) {
 	cfgfn = fn
 	// os.ReadFile returns a byte slice of the file contents and an error (which may be nil).
@@ -1537,7 +1538,7 @@ func (r checkResult) String() string {
 // read all ones" except by content. Every field width this test reads has reserved bits that are
 // hardwired to zero in a responding device, so an all-ones read means the device is not there.
 // lnkdownUspLnkSta in trainpolling.go is the UINT16 case of the same value, and pollLinkUp and
-// getUspLinkSpeed already make this assumption.
+// uspLinkSpeed already make this assumption.
 func isUnreachableRead(size pb.LinkTrain_PciConfigField_SizeEnum, raw uint32) bool {
 	switch size {
 	case pb.LinkTrain_PciConfigField_UINT8:
@@ -2200,7 +2201,7 @@ func RunContext(ctx context.Context, cfg *pb.LinkTrain) (pass bool, _ error) {
 
 // WriteResultPbtxt writes out the result in a pb.txt.
 func WriteResultPbtxt(outfn string) error {
-	// Marshals test resuLts into pbtxt bytes per link.
+	// Marshals test results into pbtxt bytes per link.
 	cfgs := make([]*pb.LinkTrain, len(Lts))
 	for i, lt := range Lts {
 		cfgs[i] = lt.Cfg

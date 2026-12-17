@@ -69,9 +69,8 @@ go_test(
     ],
 )
 
-# USE_BAZEL_VERSION=7.5.0 bazelisk \
-# bazel build //ltt:ltt \
-#   --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64
+# Bazelisk uses the Bazel version pinned in .bazelversion:
+# bazel build //ltt:ltt --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64
 go_binary(
     name = "ltt",
     srcs = ["ltt.go"],

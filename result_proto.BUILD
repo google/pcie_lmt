@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The data model for the results library, including functions for converting back and forth between
-# protobuf and struct representations.
+# Go proto library for the ocpdiag archive's results.proto data model.
 
 load("@io_bazel_rules_go//proto:def.bzl", "go_proto_library")
 load("@rules_proto//proto:defs.bzl", "proto_library")

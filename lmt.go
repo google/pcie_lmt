@@ -34,10 +34,8 @@ import (
 )
 
 var (
-	// git_hash := $(git rev-parse --short HEAD || echo 'development')
-	// current_time = $(date +"%Y-%m-%d:T%H:%M:%S")
-	// go -ldflags "-X main.version=$git_hash -X main.buildTime=$current_time" lmt.go
-	// The init value here is stamped by the coder. The binary builder is expected to overwrite them.
+	// The go_binary rule in BUILD stamps version and buildTime with -X linker flags.
+	// The init values are used only by builds that do not stamp them.
 	version   = "2024-02-04"
 	buildTime = "unknown"
 
@@ -151,7 +149,7 @@ func main() {
 		}
 	}
 
-	// Automatically dump the test spec to a spec.dump.json.
+	// Automatically dump the test spec to <spec path without extension>.dump.json.
 	opt := protojson.MarshalOptions{
 		UseProtoNames:   true,
 		UseEnumNumbers:  false,

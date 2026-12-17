@@ -32,18 +32,16 @@ import (
 )
 
 var (
-	// git_hash := $(git rev-parse --short HEAD || echo 'development')
-	// current_time = $(date +"%Y-%m-%d:T%H:%M:%S")
-	// go -ldflags "-X main.version=$git_hash -X main.buildTime=$current_time" lmt.go
-	// The init value here is stamped by the coder. The binary builder is expected to overwrite them.
+	// The go_binary rule in BUILD stamps version and buildTime with -X linker flags.
+	// The init values are used only by builds that do not stamp them.
 	version   = "2024-05-17"
 	buildTime = "unknown"
 
 	getVer         = flag.Bool("version", false, "Return the version number.")
 	cfgfn          = flag.String("cfgpb", "", "Config pbtxt file name")
 	resfn          = flag.String("outpb", "result.pbtxt", "Result pbtxt file name")
-	bus            = flag.String("bus", "", "Deprecated. Use -bdf instead. A comma-separted list of bus numbers.")
-	bdf            = flag.String("bdf", "", "A comma-separted list of DDDD:BB:dd.f numbers.")
+	bus            = flag.String("bus", "", "Deprecated. Use -bdf instead. A comma-separated list of bus numbers.")
+	bdf            = flag.String("bdf", "", "A comma-separated list of DDDD:BB:dd.f numbers.")
 	method         = flag.String("method", "", "Link training method: retrain, retrain_with_eq, sbr, reenable, or speed_step")
 	iterations     = flag.Int("iterations", 0, "The number of link training iterations.")
 	parallel       = flag.Bool("parallel", true, "If true, tests multiple links in parallel.")

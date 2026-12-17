@@ -13,7 +13,7 @@ device IDs, and BDFs of both the upstream port (`usp_vendor_id`,
 `dsp_device_ids`, `dsp_bdfs`) ends of each link. All set fields in `link_target`
 are ANDed, and unset fields (or empty lists) act as wildcards. At least one of
 these six filter fields must be set, either in the spec or through the `-bdf` or
-`-bus` flags: a spec without any
+(deprecated) `-bus` flags: a spec without any
 filter fails before any link is touched, unless `link_target` sets
 `all_links: true` to explicitly train every eligible link. PCIe config
 space register fields are specified in the proto for checking and logging. The
@@ -37,8 +37,7 @@ bazel-bin/ltt/ltt_/ltt \
   -bdf=0000:81:00.0,0000:a1:00.0 \
   -alsologtostderr=true \
   -v=1 \
-  -csv=dut_lmt_result.csv \
-  -ocp_pipe=dut_lmt_ocp.json
+  -ocp_pipe=dut_ltt_ocp.json
 ```
 
 The result is logged in `result.pbtxt`.
@@ -62,7 +61,9 @@ link_target {
 #   link_target { all_links: true }
 
 iterations: 100
-method: M_REENABLE  # Other options are M_SBR, M_RETRAIN_DEFAULT, M_RETRAIN_WITH_EQ or M_SPEED_STEP
+# method can be M_RETRAIN_DEFAULT, M_RETRAIN_WITH_EQ, M_SBR, M_REENABLE, or
+# M_SPEED_STEP (which also needs a speed_step block).
+method: M_REENABLE
 training_wait_ms: 1000
 
 continue: true

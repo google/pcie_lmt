@@ -163,7 +163,7 @@ func ReadLinkMargin(fn string, isJSON bool) (*lmtpb.LinkMargin, error) {
 	return cfg, nil
 }
 
-// bdfToUnit32 converts a BDF string to a uint32 for comparing.
+// bdf2u32 converts a BDF string to a uint32 for comparing.
 func bdf2u32(bdf string) uint32 {
 	domain := uint16(0)
 	b := uint8(0)
@@ -278,7 +278,7 @@ func MarginLinks(cfg *lmtpb.LinkMargin) error {
 	return nil
 }
 
-// outputArtifact() streams artiOut to the OcpPipe.
+// outputArtifact streams artiOut to ocpPipe, the file passed to OcpInit.
 func outputArtifact(artiOut *ocppb.OutputArtifact) {
 	artiOut.SequenceNumber = int32(seqNum.Add(1))
 	artiOut.Timestamp = timestamppb.Now()

@@ -14,7 +14,7 @@
 
 // PCIe LMT (Lane Margin Test) Proto
 // Refer to PCIe Base Specification 5.0
-// section 4.2.13 Lane Margining at Receiver.
+// section 4.2.13 Lane Margining at Receiver (and Rev 6.4 section 4.2.18).
 syntax = "proto3";
 
 package lmt_proto;
@@ -80,8 +80,8 @@ message LinkMargin {
   optional PcieLinkTarget link_target = 20;
 
   // Receiver identifier on a link, according to the PCIe Base Spec 5.0
-  // 4.2.13.1. The enumeration corresponds to the 3-bit Receiver Number
-  // encoding.
+  // 4.2.13.1 (and Rev 6.4 4.2.18.1). The enumeration corresponds to the 3-bit
+  // Receiver Number encoding.
   enum ReceiverEnum {
     R_BROADCAST0 = 0;  // Broadcast
     R_DSP_A1 = 1;      // Rx(A) (Downstream Port Receiver)
@@ -100,11 +100,11 @@ message LinkMargin {
     M_VOLTAGE = 2;
   }
 
-  // Use a list of receiver test_specs to support retimers (preferred), and/or
-  // specific USP and DSP test specs (backward compatibility only).
-  repeated TestSpec test_specs = 8;  // A list of receivers to margin.
+  // Test specs for the receivers to margin, including retimers.
+  repeated TestSpec test_specs = 8;
   message TestSpec {
-    // Defaults to R_DSP_A1 for a DSP, or R_USP_F6 for a USP.
+    // Required: a test spec whose receiver is unset (R_BROADCAST0),
+    // R_RESERVED, or not on the link is ignored with a warning.
     optional ReceiverEnum receiver = 1;
 
     // Voltage or Timing spec
@@ -114,7 +114,8 @@ message LinkMargin {
     // specified samples.
     uint32 samples = 3;  // Sampling Count 0-127 = 3*log2(number of bits N).
     // If SampleReportingMethod is rate, estimate the time:
-    // time = 2^(samples/3) / ((rate+1)/64) / (16G(gen4) or 32G(gen5))
+    // time = 2^(samples/3) / ((rate+1)/64) / link_speed, where link_speed is
+    // 16G(gen4), 32G(gen5) or 64G(gen6).
     // For 1e12 sample count, samples = 120. time = 62sec at gen4 if rate=63.
 
     // Margining time is the greater between time and dwell.
@@ -144,8 +145,9 @@ message LinkMargin {
     repeated uint32 lane_number = 9;  // If specified, only test listed lanes.
   }
 
-  // Use a list of receiver_lanes to support retimers (preferred).
-  repeated Lane receiver_lanes = 13;  // A list of lanes of receivers.
+  // Results of the lanes that completed margining on each receiver, including
+  // retimers.
+  repeated Lane receiver_lanes = 13;
   // Below are the test result section organized as Lane:MarginPoint
   message Lane {
     uint32 lane_number = 1;       // logical lane number
@@ -153,7 +155,8 @@ message LinkMargin {
     optional TestSpec tspec = 3;  // Inherited and aligned timing TestSpec
     optional TestSpec vspec = 4;  // Inherited and aligned voltage TestSpec
 
-    // LaneParameter implements PCIe Base Spec 5.0 8.4.4 parameter definitions
+    // Parameters implements PCIe Base Spec 5.0 (and Rev 6.4) 8.4.4 parameter
+    // definitions.
     Parameters lane_parameter = 5;
     message Parameters {
       uint32 num_timing_steps = 1;      // Number of Timing Steps 6-63
@@ -180,8 +183,8 @@ message LinkMargin {
         D_LEFT = 2;
         D_UP = 3;
         D_DOWN = 4;
-        D_LR = 5;  // Used when t_independent == false
-        D_UD = 6;  // Used when v_independent == false
+        D_LR = 5;  // Used when ind_left_right_timing == false
+        D_UD = 6;  // Used when ind_up_down_voltage == false
       }
       DirectionEnum direction = 1;
 
@@ -199,8 +202,14 @@ message LinkMargin {
       uint32 error_count = 4;  // response Margin Payload[5:0]
       optional uint32 sample_count = 5;
 
-      optional float percent_ui = 6;  // t_max * steps / t_steps [-0.5:+0.5]
-      optional float voltage = 7;     // v_max * steps / v_steps [-0.5V:+0.5V]
+      // Offset magnitude in UI: max_timing_offset / 100 * steps /
+      // num_timing_steps, in [0:0.5]. direction gives the sign, except for
+      // D_LR, which has none.
+      optional float percent_ui = 6;
+      // Offset magnitude in V: max_voltage_offset / 100 * steps /
+      // num_voltage_steps, in [0V:0.5V]. direction gives the sign, except for
+      // D_UD, which has none.
+      optional float voltage = 7;
       optional string error = 8;
       optional string info = 9;  // Info such as max-passing and min-failing.
     }

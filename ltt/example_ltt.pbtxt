@@ -23,7 +23,9 @@ link_target {
 }
 
 iterations: 100
-method: M_REENABLE  # Other options are M_SBR or M_RETRAIN_DEFAULT
+# method can be M_RETRAIN_DEFAULT, M_RETRAIN_WITH_EQ, M_SBR, M_REENABLE, or
+# M_SPEED_STEP (which also needs a speed_step block).
+method: M_REENABLE
 training_wait_ms: 1000
 
 continue: true

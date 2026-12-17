@@ -53,7 +53,7 @@ type Lane struct {
 	addr       int32                         // The lane address in the LMR config space.
 	rec        lmtpb.LinkMargin_ReceiverEnum // the enumerated receiver number at the 6 Rx points on a link.
 	rx         *receiver
-	speed      float64                // bps: Gen4:16E9, Gen5:32E9
+	speed      float64                // bps: Gen4:16E9, Gen5:32E9, Gen6:64E9
 	lane       *lmtpb.LinkMargin_Lane // The lane result protobuf.
 	// The following are result messages under the lane protobuf.
 	param     *lmtpb.LinkMargin_Lane_Parameters

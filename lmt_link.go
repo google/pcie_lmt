@@ -14,7 +14,7 @@
 
 package lanemargintest
 
-// Link-level procedures, including parallel lane margining and synchronizaiton.
+// Link-level procedures, including parallel lane margining and synchronization.
 
 import (
 	"fmt"
@@ -34,7 +34,8 @@ import (
 // Disclaimer: The terms here are not strictly following the PCIe terminology for legacy and
 //             implementation reasons.
 
-// marginLink conducts USP and DSP lane margining in parallel according to the TestSpecs.
+// marginLink margins the link according to the TestSpecs, one receiver at a time, in Receiver
+// Number order. Each receiver margins its lanes in parallel or in turn.
 func (lt *linktest) marginLink() {
 	lt.prepLink()
 	defer lt.restoreLink()
@@ -88,8 +89,7 @@ func (lt *linktest) marginLink() {
 
 	const numLanes = 16 // estimated array-initial-size of lanes per port.
 	lanes := make([]*lmtpb.LinkMargin_Lane, 0, maxRxPerLink*numLanes)
-	// Tests upstream lanes in parallel, followed by downstream lanes in parallel,
-	// with wait in between to avoid pcilib sysfs error
+	// lt.allRx is indexed by Receiver Number.
 	linkcheck := true
 	for _, r := range lt.allRx {
 		if r == nil {
@@ -219,7 +219,7 @@ func createReceiver(lt *linktest, rxEnum lmtpb.LinkMargin_ReceiverEnum, dspLnkSt
 	rxpt := new(receiver)
 	rxpt.testReady = false
 	rxpt.rec = rxEnum
-	// Other than the USP, all retimer and usp receivers run from the DSP port.
+	// Other than the USP, all retimer and DSP receivers run from the DSP port.
 	if rxpt.rec == lmtpb.LinkMargin_R_USP_F6 {
 		rxpt.port = lt.usp
 	} else {

@@ -40,7 +40,7 @@ IDs, and BDFs of both the upstream port (`usp_vendor_id`, `usp_device_ids`,
 ends of each link (all set fields are ANDed and unset fields or empty lists act
 as wildcards). At least one of these six filter fields must be set, either in
 the spec or through the
-`-vendor_id`, `-device_id`, `-bus` or `-bdf` flags: a
+`-vendor_id`, `-device_id`, `-bdf` or (deprecated) `-bus` flags: a
 spec without any filter fails before any link is touched, unless `link_target`
 sets `all_links: true` to explicitly test every eligible link. Each receiver point
 (upstream port, downstream port, retimers) has a timing spec and/or a voltage
@@ -85,7 +85,7 @@ bazel-bin/lmt_/lmt \
   -result=dut_lmt_result.pbtxt \
   -ocp_pipe=dut_lmt_ocp.json \
   -vendor_id=0x1000 -device_id=0xC030 \
-  -bus=0x81,0xa1,0x63
+  -bdf=0000:81:00.0,0000:a1:00.0,0000:63:00.0
 ```
 
 ## Bazel Compatibility
@@ -130,7 +130,7 @@ Test spec for eye-corner-scan:
 test_specs: {
   aspect: M_VOLTAGE
   receiver: R_RTD_C3
-  samples: 110 # log2(bits/3)
+  samples: 110  # 3*log2(bits)
   dwell: 10  # seconds
   error_limit: 10  # max 63
   start_offset: 4
@@ -146,7 +146,7 @@ Test spec for pass-fail:
 test_specs: {
   aspect: M_TIMING
   receiver: R_USP_F6
-  samples: 100  # 10^(samples/10) bits
+  samples: 100  # 2^(samples/3) bits
   dwell: 3  # seconds
   error_limit: 1
   target_offset: 10  # 31/50%*15%=10

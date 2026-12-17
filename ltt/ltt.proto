@@ -68,8 +68,8 @@ message LinkTrain {
   // link, instead of failing to parse.
   reserved 1, 2, 3;
 
-  // Output only. The BDFs of the USP and the DSP of the tested link, where
-  // secondary bus reset is issued.
+  // Output only. The BDFs of the USP and the DSP of the tested link. Every
+  // method trains the link by writing to the DSP's registers.
   optional string usp_bdf = 4;
   optional string dsp_bdf = 5;
 
@@ -170,7 +170,8 @@ message LinkTrain {
 
   CompletionTimeout completion_timeout = 22;
 
-  // Wait time per training iteration in ms, normally 100ms for all methods.
+  // Wait time in ms after Secondary Bus Reset is cleared, before checking that
+  // the link is up. Only used for M_SBR. If unset or 0, defaults to 2000 ms.
   uint32 training_wait_ms = 11;
 
   // Wait time after disable polling finished in ms before enabling the link.
@@ -221,7 +222,7 @@ message LinkTrain {
   // recover the first 0x40 bytes of the config space, which is the
   // PCI-Compatible Config Space Header according to Spec 7.2 or 7.5.1.1.
   bool recover_pci_config_space_header = 16;
-  // If this field is set to true, we dynamically adds S_RECOVER PciConfigField
+  // If this field is set to true, we dynamically add S_RECOVER PciConfigField
   // to recover all control registers in the PCIe Capability Structure defined
   // in Spec 7.5.3.
   bool recover_pcie_cap_ctrl_regs = 17;
