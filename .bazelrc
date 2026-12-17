@@ -1,5 +1,16 @@
 # Enable Bzlmod for every Bazel command
 common --enable_bzlmod
+# Resolve dependencies from MODULE.bazel only. Toolchains registered in a
+# WORKSPACE file outrank those of Bazel modules, such as protobuf's prebuilt
+# protoc.
+common --noenable_workspace
+
+# Use protobuf's prebuilt protoc instead of compiling it from C++ sources.
+common --incompatible_enable_proto_toolchain_resolution
+common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc
+# Fail the build if protobuf C++ is ever compiled again.
+common --per_file_copt=external/.*protobuf.*@--PROTOBUF_WAS_NOT_SUPPOSED_TO_BE_BUILT
+common --host_per_file_copt=external/.*protobuf.*@--PROTOBUF_WAS_NOT_SUPPOSED_TO_BE_BUILT
 
 build --stamp --workspace_status_command=$(pwd)/stamp.sh \
   --incompatible_enable_cc_toolchain_resolution
