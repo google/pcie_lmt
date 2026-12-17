@@ -18,40 +18,48 @@ module(
 )
 
 # Go rules and Gazelle
-bazel_dep(name = "rules_go", version = "0.59.0", repo_name = "io_bazel_rules_go")
-bazel_dep(name = "gazelle", version = "0.47.0", repo_name = "bazel_gazelle")
+bazel_dep(name = "rules_go", version = "0.66.0", repo_name = "io_bazel_rules_go")
+bazel_dep(name = "gazelle", version = "0.55.0", repo_name = "bazel_gazelle")
 
 # Protobuf
-bazel_dep(name = "protobuf", version = "33.4", repo_name = "com_google_protobuf")
+bazel_dep(name = "protobuf", version = "37.0", repo_name = "com_google_protobuf")
 bazel_dep(name = "rules_proto", version = "7.1.0")
-bazel_dep(name = "bazel_skylib", version = "1.8.2")
-bazel_dep(name = "rules_cc", version = "0.2.17")
-bazel_dep(name = "platforms", version = "0.0.10")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "rules_cc", version = "0.2.30")
+bazel_dep(name = "platforms", version = "1.1.0")
 
 # Go SDK for every Go build (instead of the rules_go default version)
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
-go_sdk.download(version = "1.26.8")
+go_sdk.download(
+    sdks = {
+        "darwin_amd64": ("go1.27.5.darwin-amd64.tar.gz", "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"),
+        "darwin_arm64": ("go1.27.5.darwin-arm64.tar.gz", "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"),
+        "linux_amd64": ("go1.27.5.linux-amd64.tar.gz", "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"),
+        "linux_arm64": ("go1.27.5.linux-arm64.tar.gz", "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"),
+    },
+    version = "1.27.5",
+)
 
 # Go Dependencies via Gazelle
 go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps")
 go_deps.module(
     path = "github.com/golang/glog",
-    sum = "h1:uCdmnmatrKCgMBlM4rMuJZWOkPDqdbZPnrMXDY4gI68=",
-    version = "v1.2.0",
+    sum = "h1:DrW6hGnjIhtvhOIiAKT6Psh/Kd/ldepEa81DKeiRJ5I=",
+    version = "v1.2.5",
 )
 use_repo(go_deps, "com_github_golang_glog")
 
 go_deps.module(
     path = "github.com/google/go-cmp",
-    sum = "h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=",
-    version = "v0.6.0",
+    sum = "h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=",
+    version = "v0.7.0",
 )
 use_repo(go_deps, "com_github_google_go_cmp")
 
 go_deps.module(
     path = "google.golang.org/protobuf",
-    sum = "h1:g0LwbHXjfflytmUgFgat1xm6cbqu16dca1ff07e3WwU=",
-    version = "v1.31.0",
+    sum = "h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=",
+    version = "v1.36.12",
 )
 use_repo(go_deps, "org_golang_google_protobuf")
 
