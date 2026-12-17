@@ -1,16 +1,14 @@
-# Enable Bzlmod for every Bazel command
-common --enable_bzlmod
-# Resolve dependencies from MODULE.bazel only. Toolchains registered in a
-# WORKSPACE file outrank those of Bazel modules, such as protobuf's prebuilt
-# protoc.
-common --noenable_workspace
-
-# Use protobuf's prebuilt protoc instead of compiling it from C++ sources.
+# Use protobuf's prebuilt protoc instead of compiling it from source.
+# Both flags match the Bazel 9 and protobuf 37.0 defaults; Bazel 8 defaults
+# the first one to false, and protobuf 33.4 defaulted the second one to false.
 common --incompatible_enable_proto_toolchain_resolution
 common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc
-# Fail the build if protobuf C++ is ever compiled again.
+# Fail the build if protobuf's C or C++ sources are ever compiled again:
+# --per_file_copt covers the target configuration, and --host_per_file_copt
+# covers protoc, which builds in the exec configuration.
 common --per_file_copt=external/.*protobuf.*@--PROTOBUF_WAS_NOT_SUPPOSED_TO_BE_BUILT
 common --host_per_file_copt=external/.*protobuf.*@--PROTOBUF_WAS_NOT_SUPPOSED_TO_BE_BUILT
 
-build --stamp --workspace_status_command=$(pwd)/stamp.sh \
-  --incompatible_enable_cc_toolchain_resolution
+# stamp.sh provides VERSION and BUILD_TIME for the x_defs of the lmt and ltt
+# go_binary targets.
+build --stamp --workspace_status_command=$(pwd)/stamp.sh
