@@ -252,30 +252,25 @@ func ConvertToHTML(htmlfn string) {
 	hasUseCase1 := false
 	hasUseCase2 := false
 	hasUseCase3 := false
+	classifySpec := func(spec *lmtpb.LinkMargin_TestSpec) {
+		switch {
+		case spec == nil:
+		case spec.StartOffset != nil:
+			hasUseCase1 = true
+		case spec.EyeSize != nil || spec.EyeSizeSteps != nil:
+			hasUseCase3 = true
+		case spec.TargetOffset != nil:
+			hasUseCase2 = true
+		}
+	}
 	for _, lm := range lmts.GetLinkMargin() {
 		for _, spec := range lm.GetTestSpecs() {
-			if spec.StartOffset != nil {
-				hasUseCase1 = true
-			} else if spec.EyeSize != nil {
-				hasUseCase3 = true
-			} else if spec.TargetOffset != nil {
-				hasUseCase2 = true
-			}
+			classifySpec(spec)
 		}
 		// Also check from lanes just in case
 		for _, ln := range lm.GetReceiverLanes() {
-			for _, spec := range []*lmtpb.LinkMargin_TestSpec{ln.GetTspec(), ln.GetVspec()} {
-				if spec == nil {
-					continue
-				}
-				if spec.StartOffset != nil {
-					hasUseCase1 = true
-				} else if spec.EyeSize != nil {
-					hasUseCase3 = true
-				} else if spec.TargetOffset != nil {
-					hasUseCase2 = true
-				}
-			}
+			classifySpec(ln.GetTspec())
+			classifySpec(ln.GetVspec())
 		}
 	}
 	// Fallback to assume Use Case 1 if none is clearly marked, to ensure something prints.

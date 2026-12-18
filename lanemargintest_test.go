@@ -15,6 +15,7 @@
 package lanemargintest
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -623,6 +624,141 @@ func TestOverrideUSPBDFsCopiesInput(t *testing.T) {
 	bdfs[0] = "0000:b8:00.0"
 	if got := cfg.GetLinkTarget().GetUspBdfs(); !slices.Equal(got, []string{"0000:38:00.0"}) {
 		t.Errorf("UspBdfs = %q after changing the input, want [\"0000:38:00.0\"]", got)
+	}
+}
+
+func TestValidateTestSpecs(t *testing.T) {
+	testCases := []struct {
+		name    string
+		specs   []*lmtpb.LinkMargin_TestSpec
+		wantErr string
+	}{
+		{"empty list", nil, ""},
+		{"nil element", []*lmtpb.LinkMargin_TestSpec{nil}, ""},
+		{"no eye_size", []*lmtpb.LinkMargin_TestSpec{{TargetOffset: proto.Uint32(4)}}, ""},
+		{"eye_size zero", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0)}}, ""},
+		{"eye_size positive", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0.4)}}, ""},
+		{"eye_size_steps zero", []*lmtpb.LinkMargin_TestSpec{{EyeSizeSteps: proto.Uint32(0)}}, ""},
+		{"eye_size_steps max uint16", []*lmtpb.LinkMargin_TestSpec{{EyeSizeSteps: proto.Uint32(math.MaxUint16)}}, ""},
+		{"dual eye_size and eye_size_steps", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0.4), EyeSizeSteps: proto.Uint32(14)}}, "both eye_size and eye_size_steps"},
+		{"eye_size_steps exceeds uint16", []*lmtpb.LinkMargin_TestSpec{{EyeSizeSteps: proto.Uint32(math.MaxUint16 + 1)}}, "invalid eye_size_steps"},
+		{"negative eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(-0.01)}}, "invalid eye_size"},
+		{"NaN eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.NaN()))}}, "invalid eye_size"},
+		{"positive Inf eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.Inf(1)))}}, "invalid eye_size"},
+		{"negative Inf eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.Inf(-1)))}}, "invalid eye_size"},
+		{"multi-spec index wrapping", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0.4)}, {EyeSize: proto.Float32(-0.1)}}, "test_specs[1]: invalid eye_size"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTestSpecs(tc.specs)
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("validateTestSpecs() = %v, want nil", err)
+			} else if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("validateTestSpecs() = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, content, wantErr string
+		isJSON                 bool
+	}{
+		{"ReadLinkMargin pbtxt rejects invalid eye_size", `test_specs: { eye_size: -0.1 }`, "test_specs[0]: invalid eye_size", false},
+		{"ReadLinkMargin JSON rejects invalid eye_size", `{"test_specs": [{"eye_size": -0.1}]}`, "test_specs[0]: invalid eye_size", true},
+		{"ReadLinkMargin pbtxt rejects dual-field spec", `test_specs: { eye_size: 0.4 eye_size_steps: 14 }`, "both eye_size and eye_size_steps", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := filepath.Join(t.TempDir(), "spec")
+			if err := os.WriteFile(fn, []byte(tc.content), 0644); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+			if _, err := ReadLinkMargin(fn, tc.isJSON); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ReadLinkMargin(isJSON=%t) = %v, want error containing %q", tc.isJSON, err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("ReadLinkMargin accepts re-fed output with aligned lane specs", func(t *testing.T) {
+		fn := filepath.Join(t.TempDir(), "output.pbtxt")
+		content := `
+link_target: { all_links: true }
+test_specs: { receiver: R_DSP_A1 aspect: M_TIMING eye_size: 0.4 }
+receiver_lanes: {
+  lane_number: 0
+  receiver: R_DSP_A1
+  tspec: { receiver: R_DSP_A1 aspect: M_TIMING eye_size: 0.4 eye_size_steps: 14 }
+  eye_width: 0.4
+  eye_width_steps: 14
+  pass: true
+}`
+		if err := os.WriteFile(fn, []byte(content), 0644); err != nil {
+			t.Fatalf("os.WriteFile() failed: %v", err)
+		}
+		if _, err := ReadLinkMargin(fn, false); err != nil {
+			t.Errorf("ReadLinkMargin() on re-fed output failed: %v", err)
+		}
+	})
+
+	t.Run("MarginLinks rejects invalid test_specs before PCI scan", func(t *testing.T) {
+		oldScan := pciScanDevices
+		t.Cleanup(func() { pciScanDevices = oldScan })
+		pciScanDevices = func() pci.Dev {
+			t.Error("MarginLinks() scanned PCI devices despite invalid test_specs")
+			return pci.Dev{}
+		}
+		for _, tc := range []struct {
+			name, wantErr string
+			spec          *lmtpb.LinkMargin_TestSpec
+		}{
+			{"negative eye_size", "invalid eye_size", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(-0.1)}},
+			{"dual eye_size and eye_size_steps", "both eye_size and eye_size_steps", &lmtpb.LinkMargin_TestSpec{EyeSize: proto.Float32(0.4), EyeSizeSteps: proto.Uint32(14)}},
+		} {
+			cfg := &lmtpb.LinkMargin{
+				LinkTarget: &lmtpb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+				TestSpecs:  []*lmtpb.LinkMargin_TestSpec{tc.spec},
+			}
+			if err := MarginLinks(cfg); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("MarginLinks(%s) = %v, want error containing %q", tc.name, err, tc.wantErr)
+			}
+		}
+	})
+}
+
+func TestConvertToHTMLUseCase3(t *testing.T) {
+	testCases := []struct {
+		name string
+		lm   *lmtpb.LinkMargin
+	}{
+		{
+			name: "top-level eye_size_steps",
+			lm:   &lmtpb.LinkMargin{TestSpecs: []*lmtpb.LinkMargin_TestSpec{{EyeSizeSteps: proto.Uint32(14)}}},
+		},
+		{
+			name: "lane tspec eye_size_steps",
+			lm: &lmtpb.LinkMargin{
+				ReceiverLanes: []*lmtpb.LinkMargin_Lane{{
+					Receiver: lmtpb.LinkMargin_R_DSP_A1,
+					Tspec:    &lmtpb.LinkMargin_TestSpec{EyeSizeSteps: proto.Uint32(14)},
+				}},
+			},
+		},
+		{name: "lane vspec eye_size_steps", lm: &lmtpb.LinkMargin{ReceiverLanes: []*lmtpb.LinkMargin_Lane{{Vspec: &lmtpb.LinkMargin_TestSpec{EyeSizeSteps: proto.Uint32(62)}}}}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := lmts
+			t.Cleanup(func() { lmts = orig })
+			lmts = &lmtpb.LinkMarginTest{LinkMargin: []*lmtpb.LinkMargin{tc.lm}}
+			htmlFn := filepath.Join(t.TempDir(), "report.html")
+			ConvertToHTML(htmlFn)
+			data, err := os.ReadFile(htmlFn)
+			if err != nil {
+				t.Fatalf("os.ReadFile() failed: %v", err)
+			}
+			if !strings.Contains(string(data), "Eye Size Check (Use Case 3)") {
+				t.Errorf("ConvertToHTML() missing Use Case 3 description")
+			}
+		})
 	}
 }
 
