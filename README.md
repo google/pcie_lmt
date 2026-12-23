@@ -195,4 +195,11 @@ voltage_margins:  {
 - **Parallel vs. sequential lane margining**: Lanes run in parallel only when `ind_error_sampler` is `true`. When `ind_error_sampler` is `false`, LMT margins lanes sequentially (round-robin, one point per lane) because Link Recovery error events are link-wide (PCIe Base Spec 6.4 §4.2.18.2) and concurrent margining can contaminate other lanes.
 - **Sample reporting method**: Per PCIe Base Spec §8.4.4, `sample_reporting_method = true` (sampling rate) and `false` (`MSampleCount`) are mutually exclusive. When `true`, LMT computes tested bits from `dwell_actual * ((rate + 1) / 64) * link_speed`.
 - **BER confidence level (Poisson)**: For `N = 2^(samples/3)` bits and at most `E` errors, the confidence level that true BER is below `BER_target` is `CL = 1 - sum_{k=0}^{E} (lambda^k * exp(-lambda) / k!)` with `lambda = N * BER_target`.
+- **Bounded exponential eye scan (`search_mode: SEARCH_MODE_BOUNDED_EXP`)**:
+  Opt-in search mode for until-fail eye exploration (`start_offset` set,
+  `target_offset` unset) on non-retimer receivers with
+  `ind_error_sampler = true`. Starts from `start_offset` (falling back to inward
+  binary search if `start_offset` fails), gallops outward with a capped step
+  size and edge-braking on non-zero passing error counts, and binary-refines the
+  pass/fail boundary. Default remains `SEARCH_MODE_LINEAR`.
 

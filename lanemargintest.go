@@ -106,6 +106,7 @@ var (
 	testRunEnd *ocppb.TestRunEnd
 
 	pciScanDevices = pci.ScanDevices
+	pciDevValid    = func(d pci.Dev) bool { return d.Valid() }
 )
 
 // OcpInit initializes the OCP output headers.
@@ -224,13 +225,14 @@ func MarginLinks(cfg *lmtpb.LinkMargin) error {
 
 	// Gets a list of PCI devices.
 	devs := pciScanDevices()
-	if !devs.Valid() {
+	if !pciDevValid(devs) {
 		err := fmt.Errorf("no pcie devices found")
 		return err
 	}
 
 	// Gets a list of links matching the test configuration.
-	lts, err := getLinks(devs, cfg)
+	var err error
+	lts, err = getLinks(devs, cfg)
 	if err != nil {
 		return err
 	}
@@ -244,29 +246,33 @@ func MarginLinks(cfg *lmtpb.LinkMargin) error {
 
 	// Tests all links in parallel. Waits for all links to finish testing.
 	var wg sync.WaitGroup
-	for _, lt := range lts {
+	linkErrs := make([]error, len(lts))
+	for i, lt := range lts {
 		log.V(1).Infoln(lt.usp.dev.BDFString(), " test ready? ", lt.testReady)
 		if lt.testReady {
-			wg.Add(1)
-			go func(lt *linktest) {
-				defer wg.Done()
-				lt.marginLink()
-			}(lt)
+			wg.Go(func() {
+				linkErrs[i] = lt.marginLink()
+			})
 		}
 	}
 	wg.Wait()
 
 	// OCP TestRunEnd
-	testRunEnd.Status = ocppb.TestRunEnd_COMPLETE
+	runErr := errors.Join(linkErrs...)
 	testRunEnd.Result = ocppb.TestRunEnd_NOT_APPLICABLE
-	for _, lt := range lts {
-		if lt.testReady {
-			for _, l := range lt.pb.ReceiverLanes {
-				if l.Pass != nil {
-					if *l.Pass && testRunEnd.Result != ocppb.TestRunEnd_FAIL {
-						testRunEnd.Result = ocppb.TestRunEnd_PASS
-					} else {
-						testRunEnd.Result = ocppb.TestRunEnd_FAIL
+	if runErr != nil {
+		testRunEnd.Status = ocppb.TestRunEnd_ERROR
+	} else {
+		testRunEnd.Status = ocppb.TestRunEnd_COMPLETE
+		for _, lt := range lts {
+			if lt.testReady {
+				for _, l := range lt.pb.ReceiverLanes {
+					if l.Pass != nil {
+						if *l.Pass && testRunEnd.Result != ocppb.TestRunEnd_FAIL {
+							testRunEnd.Result = ocppb.TestRunEnd_PASS
+						} else {
+							testRunEnd.Result = ocppb.TestRunEnd_FAIL
+						}
 					}
 				}
 			}
@@ -283,7 +289,7 @@ func MarginLinks(cfg *lmtpb.LinkMargin) error {
 	ocpPipe.Close()
 	ocpPipeLock.Unlock()
 
-	return nil
+	return runErr
 }
 
 // outputArtifact streams artiOut to ocpPipe, the file passed to OcpInit.
@@ -431,8 +437,20 @@ func matchBDF(bdfs []string, d pci.PCIDevInfo) bool {
 	return false
 }
 
-// validateTestSpec validates that any configured eye_size value is finite and
-// non-negative.
+// isRetimerReceiver reports whether rec is one of the retimer pseudo-port receivers.
+func isRetimerReceiver(rec lmtpb.LinkMargin_ReceiverEnum) bool {
+	switch rec {
+	case lmtpb.LinkMargin_R_RTU_B2,
+		lmtpb.LinkMargin_R_RTD_C3,
+		lmtpb.LinkMargin_R_RTU_D4,
+		lmtpb.LinkMargin_R_RTD_E5:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateTestSpec validates TestSpec fields such as eye_size and search_mode.
 func validateTestSpec(spec *lmtpb.LinkMargin_TestSpec) error {
 	if spec == nil {
 		return nil
@@ -442,6 +460,22 @@ func validateTestSpec(spec *lmtpb.LinkMargin_TestSpec) error {
 		if math.IsNaN(es) || math.IsInf(es, 0) || es < 0 {
 			return fmt.Errorf("invalid eye_size %v: must be finite and >= 0", *spec.EyeSize)
 		}
+	}
+	switch spec.GetSearchMode() {
+	case lmtpb.LinkMargin_TestSpec_SEARCH_MODE_UNSPECIFIED,
+		lmtpb.LinkMargin_TestSpec_SEARCH_MODE_LINEAR:
+	case lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP:
+		if spec.StartOffset == nil {
+			return errors.New("SEARCH_MODE_BOUNDED_EXP requires start_offset (eye-scan mode only)")
+		}
+		if spec.TargetOffset != nil {
+			return errors.New("SEARCH_MODE_BOUNDED_EXP cannot be used with target_offset (until-fail exploration only)")
+		}
+		if isRetimerReceiver(spec.GetReceiver()) {
+			return fmt.Errorf("SEARCH_MODE_BOUNDED_EXP is not supported on retimer receiver %s", spec.GetReceiver())
+		}
+	default:
+		return fmt.Errorf("unknown search_mode %d", spec.GetSearchMode())
 	}
 	return nil
 }
@@ -533,7 +567,7 @@ func matchLinkTarget(uspInfo, dspInfo pci.PCIDevInfo, target *lmtpb.PcieLinkTarg
 }
 
 // getLinks gets a list of PCIe ports according to the proto param.
-func getLinks(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
+var getLinks = func(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
 	var err error
 	const numLinks = 8 // estimated array-initial-size of links to be tested.
 	lts = make([]*linktest, 0, numLinks)

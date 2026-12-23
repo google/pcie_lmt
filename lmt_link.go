@@ -37,7 +37,7 @@ import (
 
 // marginLink margins the link according to the TestSpecs, one receiver at a time, in Receiver
 // Number order. Each receiver margins its lanes in parallel or in turn.
-func (lt *linktest) marginLink() {
+func (lt *linktest) marginLink() error {
 	lt.prepLink()
 	defer lt.restoreLink()
 	// Creates and initializes lanes under each receiver port, only when it's specified and
@@ -86,6 +86,10 @@ func (lt *linktest) marginLink() {
 				lane.Tspec = proto.Clone(spec).(*lmtpb.LinkMargin_TestSpec)
 			}
 		}
+	}
+
+	if err := lt.validateBoundedExpReceivers(); err != nil {
+		return err
 	}
 
 	const numLanes = 16 // estimated array-initial-size of lanes per port.
@@ -192,6 +196,42 @@ func (lt *linktest) marginLink() {
 	}
 
 	lt.pb.ReceiverLanes = lanes
+	return nil
+}
+
+// validateBoundedExpReceivers verifies that every receiver scheduled for
+// SEARCH_MODE_BOUNDED_EXP supports an independent error sampler before any
+// margin commands are issued on the link.
+func (lt *linktest) validateBoundedExpReceivers() error {
+	for _, r := range lt.allRx {
+		if r == nil || !r.testReady || r.parallel {
+			continue
+		}
+		if !slices.ContainsFunc(r.lanes, func(ln *Lane) bool {
+			return ln.Tspec.GetSearchMode() == lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP ||
+				ln.Vspec.GetSearchMode() == lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP
+		}) {
+			continue
+		}
+		message := fmt.Sprintf("%s: SEARCH_MODE_BOUNDED_EXP requires independent error sampler", r.rxRepr())
+		log.Errorf("%s", message)
+		fullMessage := lt.pb.GetMessage() + message + " | "
+		lt.pb.Message = &fullMessage
+		outputArtifact(&ocppb.OutputArtifact{
+			Artifact: &ocppb.OutputArtifact_TestRunArtifact{
+				TestRunArtifact: &ocppb.TestRunArtifact{
+					Artifact: &ocppb.TestRunArtifact_Error{
+						Error: &ocppb.Error{
+							Symptom: "pcie-bounded-exp-unsupported",
+							Message: message,
+						},
+					},
+				},
+			},
+		})
+		return errors.New(message)
+	}
+	return nil
 }
 
 // createReceiver creates the receiver rxEnum of the link lt, and initializes its lanes.

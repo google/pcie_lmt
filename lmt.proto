@@ -139,6 +139,15 @@ message LinkMargin {
     optional uint32 target_offset = 8;
     optional float eye_size = 10;
 
+    enum SearchMode {
+      SEARCH_MODE_UNSPECIFIED = 0;  // Defaults to SEARCH_MODE_LINEAR.
+      SEARCH_MODE_LINEAR = 1;       // Monotonic outward scan from start_offset.
+      SEARCH_MODE_BOUNDED_EXP = 2;  // Capped exponential outward gallop from
+                                    // start_offset (with inward binary fallback
+                                    // on initial fail) + binary refinement.
+    }
+    optional SearchMode search_mode = 11;
+
     // By default, all lanes on a port are tested.
     // For bring-up use case, margining can be tested only on a single lane.
     // However, the same lane_number must be specified on both tspec and vspec.

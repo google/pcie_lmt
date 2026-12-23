@@ -250,12 +250,16 @@ func ConvertToHTML(htmlfn string) {
 	fmt.Fprintln(f, "        <ul>")
 
 	hasUseCase1 := false
+	hasBoundedExp := false
 	hasUseCase2 := false
 	hasUseCase3 := false
 	for _, lm := range lmts.GetLinkMargin() {
 		for _, spec := range lm.GetTestSpecs() {
 			if spec.StartOffset != nil {
 				hasUseCase1 = true
+				if spec.GetSearchMode() == lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP {
+					hasBoundedExp = true
+				}
 			} else if spec.EyeSize != nil {
 				hasUseCase3 = true
 			} else if spec.TargetOffset != nil {
@@ -270,6 +274,9 @@ func ConvertToHTML(htmlfn string) {
 				}
 				if spec.StartOffset != nil {
 					hasUseCase1 = true
+					if spec.GetSearchMode() == lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP {
+						hasBoundedExp = true
+					}
 				} else if spec.EyeSize != nil {
 					hasUseCase3 = true
 				} else if spec.TargetOffset != nil {
@@ -285,6 +292,9 @@ func ConvertToHTML(htmlfn string) {
 
 	if hasUseCase1 {
 		fmt.Fprintln(f, "            <li><b>Eye Exploration (Use Case 1):</b> Test margining outwards step-by-step until max passing offset or error limit.</li>")
+	}
+	if hasBoundedExp {
+		fmt.Fprintln(f, "            <li><b>Bounded Exponential Search (SEARCH_MODE_BOUNDED_EXP):</b> Opt-in capped exponential outward gallop from start_offset (with inward binary fallback on initial fail) and binary refinement; requires independent error sampler and non-retimer receivers.</li>")
 	}
 	if hasUseCase2 {
 		fmt.Fprintln(f, "            <li><b>Target Offset (Use Case 2):</b> Check only a target passing margin for pass/fail.</li>")
