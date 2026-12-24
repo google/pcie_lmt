@@ -77,6 +77,8 @@ const (
 
 	// ExpLnkCap is the Link Capabilities register offset (32-bit, Section 7.5.3.6).
 	ExpLnkCap = 0x0c
+	// ExpLnkCapWidthMask selects the Maximum Link Width field (bits 9:4) in Link Capabilities.
+	ExpLnkCapWidthMask = 0x000003f0
 	// ExpLnkCapLBNC is the Link Bandwidth Notification Capability bit (bit 21).
 	ExpLnkCapLBNC = 0x00200000
 

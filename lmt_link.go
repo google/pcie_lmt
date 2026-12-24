@@ -17,6 +17,7 @@ package lanemargintest
 // Link-level procedures, including parallel lane margining and synchronization.
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -235,14 +236,65 @@ func createReceiver(lt *linktest, rxEnum lmtpb.LinkMargin_ReceiverEnum, dspLnkSt
 			rxpt.rec, rxpt.port.speed, rxpt.rxwg, rxpt.linkwg, rxpt)
 	}
 	// Run lanes in parallel if the receiver lane has independent error sampler.
-	var err error
-	if rxpt.parallel, err = rxpt.lanes[0].GetIndErrorSampler(); err != nil {
-		message := lt.pb.GetMessage() + err.Error() + " | "
-		lt.pb.Message = &message
+	// Guard createReceiver probing on a valid extended-capability offset so ports
+	// lacking LMR (lmrAddr == 0) do not receive config-space writes to standard PCI
+	// headers, BARs, or capabilities here.
+	// Probing is per-receiver (matching pcilmr), so receivers sharing lt.dsp (A1 and
+	// retimers B2..E5) are probed independently.
+	if len(rxpt.lanes) > 0 && rxpt.port.lmrAddr >= pci.ExtCapStart {
+		var err error
+		if rxpt.parallel, err = rxpt.lanes[0].GetIndErrorSampler(); err != nil &&
+			!errors.Is(err, errTrailingNoCmd) &&
+			rxpt.port.maxWidth > rxpt.port.width &&
+			isValidPCIeLinkWidth(rxpt.port.maxWidth) {
+			// On a link narrower than its maximum width, lane reversal anchors logical
+			// lane 0 at LMR register (maxWidth - 1) instead of 0 (PCIe 6.4 sections
+			// 4.2.7.3.2.2 and 7.7.10). Probe that register and remap active logical lanes
+			// downward if it answers cleanly.
+			topLane := int(rxpt.port.maxWidth) - 1
+			if lmrLaneAddr(rxpt.port.lmrAddr, topLane) <= pci.ExtConfigSpaceSize-4 {
+				probe := new(Lane)
+				probe.Init(lt.pb, rxpt.port.dev, topLane, rxpt.port.lmrAddr,
+					rxpt.rec, rxpt.port.speed, rxpt.rxwg, rxpt.linkwg, rxpt)
+				// Require a clean probe (probeErr == nil, ignoring even errTrailingNoCmd)
+				// before remapping away from slot 0; drop probeErr so LinkMargin.message
+				// preserves the primary slot-0 failure if topLane also fails.
+				if parallel, probeErr := probe.GetIndErrorSampler(); probeErr == nil {
+					rxpt.parallel = parallel
+					err = nil
+					for i, ln := range rxpt.lanes {
+						ln.addr = lmrLaneAddr(rxpt.port.lmrAddr, topLane-i)
+					}
+					info := fmt.Sprintf("Info: %s: Lane reversal detected (width=%d, max_width=%d); logical lanes 0..%d map to LMR registers %d..%d | ",
+						rxpt.rxRepr(), rxpt.port.width, rxpt.port.maxWidth, rxpt.port.width-1, topLane, topLane-int(rxpt.port.width)+1)
+					log.Info(info)
+					message := lt.pb.GetMessage() + info
+					lt.pb.Message = &message
+				} else {
+					log.V(1).Infof("%s: Top-lane reversal probe at LMR register %d failed: %v",
+						rxpt.rxRepr(), topLane, probeErr)
+				}
+			}
+		}
+		if err != nil {
+			message := lt.pb.GetMessage() + err.Error() + " | "
+			lt.pb.Message = &message
+		}
 	}
 	// Registers the margin hooks.
 	rxpt.marginHooks = buildMarginHooks(rxpt)
 	return rxpt
+}
+
+// isValidPCIeLinkWidth reports whether w is a defined Maximum Link Width
+// encoding in PCIe 6.4 section 7.5.3.6 (Table 7-23).
+func isValidPCIeLinkWidth(w uint32) bool {
+	switch w {
+	case 1, 2, 4, 8, 16:
+		return true
+	default:
+		return false
+	}
 }
 
 // diagnoseLanes gathers the results of the lanes that completed margining and outputs the

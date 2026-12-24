@@ -185,6 +185,268 @@ func TestCreateReceiver(t *testing.T) {
 	}
 }
 
+func TestCreateReceiverLaneReversal(t *testing.T) {
+	testCases := []struct {
+		name            string
+		rec             lmtpb.LinkMargin_ReceiverEnum
+		width           uint32
+		maxWidth        uint32
+		activeLanes     func(uint32) bool
+		indErrorSampler bool
+		wantReversed    bool
+		wantParallel    bool
+		wantProbedLane  *uint32 // If non-nil, asserts whether this lane received any command.
+		wantProbed      bool
+		wantMsgSubstr   string
+		wantNoMsgSubstr string
+	}{
+		{
+			name:            "degraded x8 reversed without ind error sampler",
+			rec:             lmtpb.LinkMargin_R_USP_F6,
+			width:           8,
+			maxWidth:        16,
+			activeLanes:     func(l uint32) bool { return l >= 8 && l <= 15 },
+			indErrorSampler: false,
+			wantReversed:    true,
+			wantParallel:    false,
+			wantMsgSubstr:   "Lane reversal detected (width=8, max_width=16); logical lanes 0..7 map to LMR registers 15..8",
+			wantNoMsgSubstr: "LMR command failed",
+		},
+		{
+			name:            "degraded x8 reversed with ind error sampler",
+			rec:             lmtpb.LinkMargin_R_DSP_A1,
+			width:           8,
+			maxWidth:        16,
+			activeLanes:     func(l uint32) bool { return l >= 8 && l <= 15 },
+			indErrorSampler: true,
+			wantReversed:    true,
+			wantParallel:    true,
+			wantMsgSubstr:   "Lane reversal detected",
+			wantNoMsgSubstr: "LMR command failed",
+		},
+		{
+			name:            "degraded x8 normal order skips top-lane probe",
+			rec:             lmtpb.LinkMargin_R_USP_F6,
+			width:           8,
+			maxWidth:        16,
+			activeLanes:     func(l uint32) bool { return l <= 7 },
+			indErrorSampler: true,
+			wantReversed:    false,
+			wantParallel:    true,
+			wantProbedLane:  proto.Uint32(15),
+			wantProbed:      false,
+		},
+		{
+			name:            "degraded x8 neither end responds keeps original mapping",
+			rec:             lmtpb.LinkMargin_R_USP_F6,
+			width:           8,
+			maxWidth:        16,
+			activeLanes:     func(uint32) bool { return false },
+			wantReversed:    false,
+			wantProbedLane:  proto.Uint32(15),
+			wantProbed:      true,
+			wantMsgSubstr:   "LMR command failed",
+			wantNoMsgSubstr: "Lane reversal",
+		},
+		{
+			name:            "degraded x8 with out-of-range maxWidth skips probe",
+			rec:             lmtpb.LinkMargin_R_DSP_A1,
+			width:           8,
+			maxWidth:        63,
+			activeLanes:     func(uint32) bool { return false },
+			wantReversed:    false,
+			wantProbedLane:  proto.Uint32(62),
+			wantProbed:      false,
+			wantMsgSubstr:   "LMR command failed",
+			wantNoMsgSubstr: "Lane reversal",
+		},
+		{
+			name:            "full width x16 skips top-lane probe on lane 0 error",
+			rec:             lmtpb.LinkMargin_R_USP_F6,
+			width:           16,
+			maxWidth:        16,
+			activeLanes:     func(l uint32) bool { return l == 15 },
+			wantReversed:    false,
+			wantProbedLane:  proto.Uint32(15),
+			wantProbed:      false,
+			wantMsgSubstr:   "LMR command failed",
+			wantNoMsgSubstr: "Lane reversal",
+		},
+		{
+			name:            "reserved maxWidth skips top-lane probe",
+			rec:             lmtpb.LinkMargin_R_USP_F6,
+			width:           4,
+			maxWidth:        6,
+			activeLanes:     func(l uint32) bool { return l >= 2 && l <= 5 },
+			wantReversed:    false,
+			wantProbedLane:  proto.Uint32(5),
+			wantProbed:      false,
+			wantMsgSubstr:   "LMR command failed",
+			wantNoMsgSubstr: "Lane reversal",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeLMR(nil)
+			if tc.indErrorSampler {
+				f.caps[RptControlCapabilities] |= MskIndErrorSampler
+			}
+			f.fail = func(lane uint32, _ uint16) bool { return !tc.activeLanes(lane) }
+			f.install(t)
+
+			p := &port{width: tc.width, maxWidth: tc.maxWidth, lmrAddr: fakeLMRAddr}
+			lt := &linktest{
+				usp: p,
+				dsp: p,
+				pb:  &lmtpb.LinkMargin{},
+				wg:  new(sync.WaitGroup),
+			}
+
+			rx := createReceiver(lt, tc.rec, 0)
+			if rx == nil {
+				t.Fatalf("createReceiver(%s) = nil, want receiver", tc.rec)
+			}
+			if rx.parallel != tc.wantParallel {
+				t.Errorf("rx.parallel = %t, want %t", rx.parallel, tc.wantParallel)
+			}
+			if len(rx.lanes) != int(tc.width) {
+				t.Fatalf("len(rx.lanes) = %d, want %d", len(rx.lanes), tc.width)
+			}
+			for i, ln := range rx.lanes {
+				if ln.laneNumber != uint32(i) {
+					t.Errorf("lanes[%d].laneNumber = %d, want %d", i, ln.laneNumber, i)
+				}
+				wantRegLane := i
+				if tc.wantReversed {
+					wantRegLane = int(tc.maxWidth) - 1 - i
+				}
+				wantAddr := lmrLaneAddr(fakeLMRAddr, wantRegLane)
+				if ln.addr != wantAddr {
+					t.Errorf("lanes[%d].addr = %#x, want %#x (reg lane %d)", i, ln.addr, wantAddr, wantRegLane)
+				}
+			}
+			if tc.wantProbedLane != nil {
+				probed := len(f.laneTrace(*tc.wantProbedLane)) > 0
+				if probed != tc.wantProbed {
+					t.Errorf("lane %d probed = %t, want %t", *tc.wantProbedLane, probed, tc.wantProbed)
+				}
+			}
+			msg := lt.pb.GetMessage()
+			if tc.wantMsgSubstr == "" && msg != "" {
+				t.Errorf("lt.pb.Message = %q, want empty", msg)
+			}
+			if tc.wantMsgSubstr != "" && !strings.Contains(msg, tc.wantMsgSubstr) {
+				t.Errorf("lt.pb.Message = %q, want substring %q", msg, tc.wantMsgSubstr)
+			}
+			if tc.wantNoMsgSubstr != "" && strings.Contains(msg, tc.wantNoMsgSubstr) {
+				t.Errorf("lt.pb.Message = %q, want no substring %q", msg, tc.wantNoMsgSubstr)
+			}
+		})
+	}
+}
+
+func TestCreateReceiverLaneReversalGuards(t *testing.T) {
+	t.Run("missing lmrAddr performs no config writes", func(t *testing.T) {
+		origRead, origWrite := readWord, writeWord
+		t.Cleanup(func() { readWord, writeWord = origRead, origWrite })
+		writes := 0
+		writeWord = func(_ pci.Dev, addr int32, val uint16) {
+			writes++
+			t.Errorf("unexpected writeWord(addr=%#x, val=%#x) when lmrAddr=0", addr, val)
+		}
+		readWord = func(_ pci.Dev, addr int32) uint16 {
+			// buildMarginHooks may read Vendor/Device ID for optional port hooks.
+			if addr != pci.RegVendorID && addr != pci.RegDeviceID {
+				t.Errorf("unexpected readWord(addr=%#x) when lmrAddr=0", addr)
+			}
+			return 0
+		}
+		p := &port{width: 8, maxWidth: 16, lmrAddr: 0}
+		lt := &linktest{usp: p, dsp: p, pb: &lmtpb.LinkMargin{}, wg: new(sync.WaitGroup)}
+		rx := createReceiver(lt, lmtpb.LinkMargin_R_USP_F6, 0)
+		if rx == nil {
+			t.Fatal("createReceiver() = nil, want receiver")
+		}
+		if writes != 0 {
+			t.Fatalf("writes = %d, want 0", writes)
+		}
+		if rx.parallel {
+			t.Errorf("rx.parallel = true, want false")
+		}
+	})
+
+	t.Run("topLane beyond extended config space skips probe", func(t *testing.T) {
+		origRead, origWrite := readWord, writeWord
+		t.Cleanup(func() { readWord, writeWord = origRead, origWrite })
+		lmrAddr := int32(pci.ExtConfigSpaceSize - 0x20) // lane 0 fits, lane 15 overflows 0x1000
+		topAddr := lmrLaneAddr(lmrAddr, 15)
+		writeWord = func(_ pci.Dev, addr int32, _ uint16) {
+			if addr >= topAddr {
+				t.Errorf("unexpected probe write at addr=%#x (>= topAddr=%#x)", addr, topAddr)
+			}
+		}
+		readWord = func(_ pci.Dev, _ int32) uint16 { return 0 }
+		p := &port{width: 8, maxWidth: 16, lmrAddr: lmrAddr}
+		lt := &linktest{usp: p, dsp: p, pb: &lmtpb.LinkMargin{}, wg: new(sync.WaitGroup)}
+		rx := createReceiver(lt, lmtpb.LinkMargin_R_USP_F6, 0)
+		if strings.Contains(lt.pb.GetMessage(), "Lane reversal") {
+			t.Errorf("unexpected lane reversal message: %q", lt.pb.GetMessage())
+		}
+		if rx.lanes[0].addr != lmrLaneAddr(lmrAddr, 0) {
+			t.Errorf("lanes[0].addr = %#x, want %#x", rx.lanes[0].addr, lmrLaneAddr(lmrAddr, 0))
+		}
+	})
+
+	t.Run("trailing NoCmd on slot 0 skips reversal probe", func(t *testing.T) {
+		origRead, origWrite := readWord, writeWord
+		t.Cleanup(func() { readWord, writeWord = origRead, origWrite })
+		const lmrAddr int32 = 0x100
+		lane0Addr := lmrLaneAddr(lmrAddr, 0)
+		topAddr := lmrLaneAddr(lmrAddr, 15)
+		sawReport := false
+		var last uint16
+		writeWord = func(_ pci.Dev, addr int32, val uint16) {
+			if addr == topAddr {
+				t.Errorf("unexpected probe of topLane (addr=%#x) after slot 0 answered ReportCtrlCap", addr)
+			}
+			if addr == lane0Addr {
+				last = val
+				if val>>3&0x7 == MarginTypeReport {
+					sawReport = true
+				}
+			}
+		}
+		readWord = func(_ pci.Dev, addr int32) uint16 {
+			if addr != lane0Addr+2 {
+				return 0
+			}
+			if last>>3&0x7 == MarginTypeReport {
+				return MskIndErrorSampler<<8 | last&0xff
+			}
+			if sawReport && last>>3&0x7 == MarginTypeNoCmd {
+				return 0 // Fail only the trailing NoCmd reflection.
+			}
+			return last
+		}
+		p := &port{width: 8, maxWidth: 16, lmrAddr: lmrAddr}
+		lt := &linktest{usp: p, dsp: p, pb: &lmtpb.LinkMargin{}, wg: new(sync.WaitGroup)}
+		rx := createReceiver(lt, lmtpb.LinkMargin_R_USP_F6, 0)
+		if !rx.parallel {
+			t.Errorf("rx.parallel = false, want true (capability from slot 0 preserved)")
+		}
+		if rx.lanes[0].addr != lane0Addr {
+			t.Errorf("lanes[0].addr = %#x, want %#x (unreversed)", rx.lanes[0].addr, lane0Addr)
+		}
+		if strings.Contains(lt.pb.GetMessage(), "Lane reversal") {
+			t.Errorf("unexpected lane reversal message: %q", lt.pb.GetMessage())
+		}
+		if !strings.Contains(lt.pb.GetMessage(), errTrailingNoCmd.Error()) {
+			t.Errorf("message = %q, want substring %q", lt.pb.GetMessage(), errTrailingNoCmd.Error())
+		}
+	})
+}
+
 func TestOutputLaneError(t *testing.T) {
 	testCases := []struct {
 		name       string

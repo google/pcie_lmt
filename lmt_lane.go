@@ -79,6 +79,12 @@ type Lane struct {
 	berVal      *ocppb.Validator
 }
 
+// lmrLaneAddr returns the config-space offset of the Margining Lane Control register
+// for the 0-based LMR register lane index (4 bytes per lane after the 8-byte header).
+func lmrLaneAddr(lmrAddr int32, lane int) int32 {
+	return lmrAddr + 8 + int32(lane)*4
+}
+
 // Init initialized a new Lane instance with the test setup.
 func (ln *Lane) Init(
 	cfg *lmtpb.LinkMargin,
@@ -94,7 +100,7 @@ func (ln *Lane) Init(
 	ln.cfg = cfg
 	ln.dev = dev
 	ln.laneNumber = uint32(laneNumber)
-	ln.addr = addr + 8 + int32(laneNumber)*4 // 4B per Lane start with 8B offset
+	ln.addr = lmrLaneAddr(addr, laneNumber)
 	ln.speed = speed
 	ln.rec = rec
 	ln.Pass = true

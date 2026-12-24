@@ -17,6 +17,7 @@ package lanemargintest
 // This file covers the PCIe LMR basic access operations.
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -89,6 +90,8 @@ const (
 	Speed64G = 6
 	// LinkStatusWidthPos is from the PCIe config space register definition.
 	LinkStatusWidthPos = 4
+	// LinkCapWidthPos is the bit position of Maximum Link Width in Link Capabilities.
+	LinkCapWidthPos = 4
 	// USP, DSP, and max 2 retimers with 2 Rx each.
 	maxRxPerLink = 6
 	// ReceiverEnumSize is the 3-bit receiver number encoding size.
@@ -189,6 +192,8 @@ func (ln *Lane) lmrCmdRspEcho(cmd *cmdRsp) error {
 	return err
 }
 
+var errTrailingNoCmd = errors.New("no command after report control capabilities")
+
 // GetIndErrorSampler reads if independent error sampler is supported by the
 // PHY. For Receivers where M IndErrorSampler is 1b, any combination of such
 // Receivers are permitted to be margined in parallel. If the trailing No
@@ -209,7 +214,7 @@ func (ln *Lane) GetIndErrorSampler() (bool, error) {
 	// Command, so the port stops transmitting this Report before the next
 	// receiver is probed, e.g. F6 at the USP after C3.
 	if err = ln.lmrBroadcastNoCmd(); err != nil {
-		return ind, fmt.Errorf("no command after report control capabilities: %w", err)
+		return ind, fmt.Errorf("%w: %w", errTrailingNoCmd, err)
 	}
 	return ind, nil
 }

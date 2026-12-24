@@ -70,6 +70,7 @@ type port struct {
 	dev           pci.Dev // PCI config access for the port.
 	isUSP         bool
 	width         uint32
+	maxWidth      uint32
 	gen           uint32
 	pcieCapOffset int32 // PCI EXP CAPABILITIES offset
 	lmrAddr       int32 // LMR capability address
@@ -616,6 +617,8 @@ func getLinks(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
 					lt.testReady = false
 					msg.WriteString(fmt.Sprintf("Error: %s: %s | ", bdf, err.Error()))
 				} else {
+					lnkCap := pci.ReadLong(p.dev, p.pcieCapOffset+pci.ExpLnkCap)
+					p.maxWidth = (lnkCap & pci.ExpLnkCapWidthMask) >> LinkCapWidthPos
 					addr := p.pcieCapOffset + pci.ExpLnkSta
 					val := pci.ReadWord(p.dev, addr)
 					p.width = uint32((val & pci.ExpLnkStaWidthMask) >> LinkStatusWidthPos)
