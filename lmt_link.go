@@ -109,11 +109,11 @@ func (lt *linktest) marginLink() {
 			Name: "LMT@" + r.hwinfo,
 		}
 		stepArti := &ocppb.TestStepArtifact{
-			Artifact:   &ocppb.TestStepArtifact_TestStepStart{stepStart},
+			Artifact:   &ocppb.TestStepArtifact_TestStepStart{TestStepStart: stepStart},
 			TestStepId: r.hwinfo,
 		}
 		outArti := &ocppb.OutputArtifact{
-			Artifact: &ocppb.OutputArtifact_TestStepArtifact{stepArti},
+			Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
 		}
 		outputArtifact(outArti)
 
@@ -151,7 +151,7 @@ func (lt *linktest) marginLink() {
 			TestStepId: r.hwinfo,
 		}
 		outArti = &ocppb.OutputArtifact{
-			Artifact: &ocppb.OutputArtifact_TestStepArtifact{stepArti},
+			Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
 		}
 		outputArtifact(outArti)
 
@@ -171,7 +171,7 @@ func (lt *linktest) marginLink() {
 			TestStepId: r.hwinfo,
 		}
 		outArti = &ocppb.OutputArtifact{
-			Artifact: &ocppb.OutputArtifact_TestStepArtifact{stepArti},
+			Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
 		}
 		outputArtifact(outArti)
 
@@ -182,11 +182,11 @@ func (lt *linktest) marginLink() {
 			Status: ocppb.TestRunEnd_COMPLETE,
 		}
 		stepArti = &ocppb.TestStepArtifact{
-			Artifact:   &ocppb.TestStepArtifact_TestStepEnd{stepEnd},
+			Artifact:   &ocppb.TestStepArtifact_TestStepEnd{TestStepEnd: stepEnd},
 			TestStepId: r.hwinfo,
 		}
 		outArti = &ocppb.OutputArtifact{
-			Artifact: &ocppb.OutputArtifact_TestStepArtifact{stepArti},
+			Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
 		}
 		outputArtifact(outArti)
 	}
@@ -350,11 +350,11 @@ func (r *receiver) diagnoseLanes(linkcheck bool, gen, width uint32) []*lmtpb.Lin
 	}
 
 	stepArti := &ocppb.TestStepArtifact{
-		Artifact:   &ocppb.TestStepArtifact_Diagnosis{diag},
+		Artifact:   &ocppb.TestStepArtifact_Diagnosis{Diagnosis: diag},
 		TestStepId: r.hwinfo,
 	}
 	outArti := &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_TestStepArtifact{stepArti},
+		Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
 	}
 	outputArtifact(outArti)
 	return lanes
@@ -367,11 +367,11 @@ func (r *receiver) outputLaneError(ln *Lane, err error) {
 		Message: fmt.Sprintf("Lane %d failed early: %v", ln.laneNumber, err),
 	}
 	stepArti := &ocppb.TestStepArtifact{
-		Artifact:   &ocppb.TestStepArtifact_Error{ocpErr},
+		Artifact:   &ocppb.TestStepArtifact_Error{Error: ocpErr},
 		TestStepId: r.hwinfo,
 	}
 	outArti := &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_TestStepArtifact{stepArti},
+		Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: stepArti},
 	}
 	outputArtifact(outArti)
 }

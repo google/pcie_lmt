@@ -273,10 +273,10 @@ func MarginLinks(cfg *lmtpb.LinkMargin) error {
 		}
 	}
 	runArti := &ocppb.TestRunArtifact{
-		Artifact: &ocppb.TestRunArtifact_TestRunEnd{testRunEnd},
+		Artifact: &ocppb.TestRunArtifact_TestRunEnd{TestRunEnd: testRunEnd},
 	}
 	artiOut := &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_TestRunArtifact{runArti},
+		Artifact: &ocppb.OutputArtifact_TestRunArtifact{TestRunArtifact: runArti},
 	}
 	outputArtifact(artiOut)
 	ocpPipeLock.Lock()
@@ -323,7 +323,7 @@ func ocpTestRunStart(cfg *lmtpb.LinkMargin) {
 		Minor: 0,
 	}
 	artiOut := &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_SchemaVersion{ver},
+		Artifact: &ocppb.OutputArtifact_SchemaVersion{SchemaVersion: ver},
 	}
 	outputArtifact(artiOut)
 
@@ -380,10 +380,10 @@ func ocpTestRunStart(cfg *lmtpb.LinkMargin) {
 
 	testRunStart.DutInfo = dutInfo
 	runArti := &ocppb.TestRunArtifact{
-		Artifact: &ocppb.TestRunArtifact_TestRunStart{testRunStart},
+		Artifact: &ocppb.TestRunArtifact_TestRunStart{TestRunStart: testRunStart},
 	}
 	artiOut = &ocppb.OutputArtifact{
-		Artifact: &ocppb.OutputArtifact_TestRunArtifact{runArti},
+		Artifact: &ocppb.OutputArtifact_TestRunArtifact{TestRunArtifact: runArti},
 	}
 	outputArtifact(artiOut)
 
