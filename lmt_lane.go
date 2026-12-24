@@ -48,14 +48,16 @@ const (
 
 // A Lane conducts a series of timing/voltage margining points
 type Lane struct {
-	cfg        *lmtpb.LinkMargin // The test configuration protobuf.
-	dev        pci.Dev           // The PCI config access for the port.
-	laneNumber uint32
-	addr       int32                         // The lane address in the LMR config space.
-	rec        lmtpb.LinkMargin_ReceiverEnum // the enumerated receiver number at the 6 Rx points on a link.
-	rx         *receiver
-	speed      float64                // bps: Gen4:16E9, Gen5:32E9, Gen6:64E9
-	lane       *lmtpb.LinkMargin_Lane // The lane result protobuf.
+	cfg             *lmtpb.LinkMargin // The test configuration protobuf.
+	dev             pci.Dev           // The PCI config access for the port.
+	laneNumber      uint32
+	lmrLaneIndex    uint32                        // 0-based LMR register lane index; valid only when hasLMRLaneIndex is true.
+	hasLMRLaneIndex bool                          // Whether lmrLaneIndex is valid in extended config space.
+	addr            int32                         // The lane address in the LMR config space.
+	rec             lmtpb.LinkMargin_ReceiverEnum // the enumerated receiver number at the 6 Rx points on a link.
+	rx              *receiver
+	speed           float64                // bps: Gen4:16E9, Gen5:32E9, Gen6:64E9
+	lane            *lmtpb.LinkMargin_Lane // The lane result protobuf.
 	// The following are result messages under the lane protobuf.
 	param     *lmtpb.LinkMargin_Lane_Parameters
 	Vspec     *lmtpb.LinkMargin_TestSpec
@@ -100,7 +102,7 @@ func (ln *Lane) Init(
 	ln.cfg = cfg
 	ln.dev = dev
 	ln.laneNumber = uint32(laneNumber)
-	ln.addr = lmrLaneAddr(addr, laneNumber)
+	ln.setLMRLane(addr, laneNumber)
 	ln.speed = speed
 	ln.rec = rec
 	ln.Pass = true
@@ -123,6 +125,19 @@ func (ln *Lane) Init(
 	ln.stepArtiOut = &ocppb.OutputArtifact{
 		Artifact: &ocppb.OutputArtifact_TestStepArtifact{TestStepArtifact: ln.mStepArti},
 	}
+}
+
+// setLMRLane sets the LMR register offset for lane and records the 0-based
+// slot index when the 4-byte register fits within PCIe extended config space.
+func (ln *Lane) setLMRLane(lmrAddr int32, lane int) {
+	ln.addr = lmrLaneAddr(lmrAddr, lane)
+	if lmrAddr >= pci.ExtCapStart && lmrAddr <= pci.ExtConfigSpaceSize-12 &&
+		lane >= 0 && lane <= int(pci.ExtConfigSpaceSize-4-lmrAddr-8)/4 {
+		ln.lmrLaneIndex = uint32(lane)
+		ln.hasLMRLaneIndex = true
+		return
+	}
+	ln.hasLMRLaneIndex = false
 }
 
 // laneRepr returns a formatted string identifying the BDF, Receiver, and Lane.
