@@ -93,7 +93,7 @@ func TestConvertToCSVCornerExtraction(t *testing.T) {
 	for _, r := range rows[2:10] {
 		gotCorners = append(gotCorners, r[13])
 	}
-	if want := []string{"A", "H", "D", "L", "W", "K", "S", "J"}; !slices.Equal(gotCorners, want) {
+	if want := []string{"D", "L", "A", "H", "W", "K", "S", "J"}; !slices.Equal(gotCorners, want) {
 		t.Errorf("corner labels = %v, want %v", gotCorners, want)
 	}
 	eyeRow := rows[10]
@@ -207,4 +207,54 @@ func TestConvertToCSVEmptyAndErrorEdgeCases(t *testing.T) {
 			t.Errorf("error row (Samples, Log10BER, Corner) = (%q, %q, %q), want (\"30\", non-empty, \"L\")", rows[3][7], rows[3][8], rows[3][13])
 		}
 	})
+}
+
+func TestConvertToCSVSortsByDirectionAndSteps(t *testing.T) {
+	pass := lmtpb.LinkMargin_Lane_MarginPoint_S_MARGINING
+	timingIn := []*lmtpb.LinkMargin_Lane_MarginPoint{
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_LEFT, 5, pass, 0, false, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_RIGHT, 8, pass, 0, false, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_RIGHT, 2, pass, 1, false, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_LEFT, 1, pass, 0, false, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_RIGHT, 2, pass, 3, false, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_RIGHT, 4, pass, 0, false, ""),
+	}
+	voltageIn := []*lmtpb.LinkMargin_Lane_MarginPoint{
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_DOWN, 6, pass, 0, true, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_UP, 9, pass, 0, true, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_UP, 3, pass, 0, true, ""),
+		testMP(lmtpb.LinkMargin_Lane_MarginPoint_D_DOWN, 2, pass, 0, true, ""),
+	}
+	timingOrig := slices.Clone(timingIn)
+	voltageOrig := slices.Clone(voltageIn)
+
+	ln := &lmtpb.LinkMargin_Lane{
+		LaneNumber:     0,
+		Receiver:       lmtpb.LinkMargin_R_DSP_A1,
+		LaneParameter:  testCSVParams(),
+		TimingMargins:  timingIn,
+		VoltageMargins: voltageIn,
+	}
+	rows := runConvertToCSV(t, &lmtpb.LinkMarginTest{
+		LinkMargin: []*lmtpb.LinkMargin{{UspBdf: proto.String("0000:17:00.0"), ReceiverLanes: []*lmtpb.LinkMargin_Lane{ln}}},
+	})
+	if len(rows) != 12 {
+		t.Fatalf("ConvertToCsv() wrote %d rows, want 12", len(rows))
+	}
+	gotOrder := make([]string, 0, 10)
+	for _, r := range rows[2:12] {
+		gotOrder = append(gotOrder, r[3]+":"+r[4]+":"+r[6])
+	}
+	wantOrder := []string{
+		"D_RIGHT:2:1", "D_RIGHT:2:3", "D_RIGHT:4:0", "D_RIGHT:8:0",
+		"D_LEFT:1:0", "D_LEFT:5:0",
+		"D_UP:3:0", "D_UP:9:0",
+		"D_DOWN:2:0", "D_DOWN:6:0",
+	}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Errorf("CSV (Direction:Steps:Errors) order = %v, want %v", gotOrder, wantOrder)
+	}
+	if !slices.Equal(ln.TimingMargins, timingOrig) || !slices.Equal(ln.VoltageMargins, voltageOrig) {
+		t.Errorf("ConvertToCsv() mutated input proto slice ordering")
+	}
 }

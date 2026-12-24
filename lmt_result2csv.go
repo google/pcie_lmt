@@ -20,6 +20,7 @@ package lanemargintest
 // this code to their need.
 
 import (
+	"cmp"
 	"encoding/csv"
 	"fmt"
 	"math"
@@ -150,6 +151,14 @@ func ConvertToCsv(csvfn string) {
 			all := make([]*lmtpb.LinkMargin_Lane_MarginPoint, 0, len(timing)+len(voltage))
 			all = append(all, timing...)
 			all = append(all, voltage...)
+			// Sort a copy by (direction, steps) so CSV plots stay monotonic for non-linear
+			// search modes without mutating chronological order in the input proto.
+			slices.SortStableFunc(all, func(a, b *lmtpb.LinkMargin_Lane_MarginPoint) int {
+				if c := cmp.Compare(a.GetDirection(), b.GetDirection()); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.GetSteps(), b.GetSteps())
+			})
 			for _, mp := range all {
 				r[eDirection] = mp.GetDirection().String()
 				r[eSteps] = fmt.Sprintf("%d", mp.GetSteps())
