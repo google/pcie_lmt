@@ -72,6 +72,7 @@ go_test(
         "lmt_margin_hook_test.go",
         "lmt_ocp_writer_test.go",
         "lmt_offset_test.go",
+        "lmt_result2csv_test.go",
         "lmt_scheduler_test.go",
         "log_capture_test.go",
     ],

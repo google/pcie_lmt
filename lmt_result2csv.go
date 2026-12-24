@@ -109,7 +109,7 @@ func ConvertToCsv(csvfn string) {
 
 	link := uint32(0) // This is used to separate links in the plot
 	for _, lm := range lmts.GetLinkMargin() {
-		if lm.GetReceiverLanes() == nil {
+		if len(lm.GetReceiverLanes()) == 0 {
 			continue
 		}
 		// make portwidth a multiple of 5 to leave gap and ease indexing.
@@ -145,7 +145,12 @@ func ConvertToCsv(csvfn string) {
 			r := make([]string, eSize)
 			r[eReceiver] = ln.GetReceiver().String()
 			r[eLane] = fmt.Sprintf("%d", ln.GetLaneNumber())
-			for _, mp := range append(ln.GetTimingMargins(), ln.GetVoltageMargins()...) {
+			timing := ln.GetTimingMargins()
+			voltage := ln.GetVoltageMargins()
+			all := make([]*lmtpb.LinkMargin_Lane_MarginPoint, 0, len(timing)+len(voltage))
+			all = append(all, timing...)
+			all = append(all, voltage...)
+			for _, mp := range all {
 				r[eDirection] = mp.GetDirection().String()
 				r[eSteps] = fmt.Sprintf("%d", mp.GetSteps())
 				r[eStatus] = mp.GetStatus().String()
@@ -196,8 +201,7 @@ func ConvertToCsv(csvfn string) {
 
 				// wasd vs. hjkl: gamer=pass; vi=fail
 				r[eCorner] = ""
-				if strings.Contains(mp.GetInfo(), "MAX PASSING") {
-					eye[eCorner] = "eye corners"
+				if strings.Contains(mp.GetInfo(), "MAX-PASSING") {
 					switch mp.GetDirection() {
 					case lmtpb.LinkMargin_Lane_MarginPoint_D_LEFT:
 						r[eCorner] = "A"
@@ -212,7 +216,7 @@ func ConvertToCsv(csvfn string) {
 						r[eCorner] = "S"
 						eye[eBottom] = r[eVmargin]
 					}
-				} else if strings.Contains(mp.GetInfo(), "MIN FAILING") {
+				} else if strings.Contains(mp.GetInfo(), "MIN-FAILING") {
 					switch mp.GetDirection() {
 					case lmtpb.LinkMargin_Lane_MarginPoint_D_LEFT:
 						r[eCorner] = "H"
@@ -226,7 +230,9 @@ func ConvertToCsv(csvfn string) {
 				}
 				w.Write(r)
 			}
-			if eye[eCorner] != "" {
+			// Omit the summary row when no corner offset was populated (e.g., D_LR/D_UD).
+			if eye[eLeft] != "" || eye[eRight] != "" || eye[eBottom] != "" || eye[eTop] != "" {
+				eye[eCorner] = "eye corners"
 				w.Write(eye)
 			}
 		}
