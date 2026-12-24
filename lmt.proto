@@ -142,7 +142,8 @@ message LinkMargin {
     // By default, all lanes on a port are tested.
     // For bring-up use case, margining can be tested only on a single lane.
     // However, the same lane_number must be specified on both tspec and vspec.
-    repeated uint32 lane_number = 9;  // If specified, only test listed lanes.
+    // If specified, only test listed logical lanes (0..width-1).
+    repeated uint32 lane_number = 9;
   }
 
   // Results of the lanes that completed margining on each receiver, including
@@ -150,7 +151,11 @@ message LinkMargin {
   repeated Lane receiver_lanes = 13;
   // Below are the test result section organized as Lane:MarginPoint
   message Lane {
-    uint32 lane_number = 1;       // logical lane number
+    // Best-effort logical lane number (0..width-1). Because PCIe defines no
+    // lane-reversal status bit, on full-width links (width == max_width) this
+    // equals the LMR slot even when lane reversal is active; on degraded links
+    // it may differ when lane reversal is detected.
+    uint32 lane_number = 1;
     ReceiverEnum receiver = 2;    // The enumerated receiver number.
     optional TestSpec tspec = 3;  // Inherited and aligned timing TestSpec
     optional TestSpec vspec = 4;  // Inherited and aligned voltage TestSpec
@@ -217,5 +222,14 @@ message LinkMargin {
     optional string extra_info = 11;
     optional float eye_width = 12;   // eye width in UI (<= 2 * target_offset).
     optional float eye_height = 13;  // eye height in V (<= 2 * target_offset).
+    // Output only. 0-based LMR register lane index accessed on the controlling
+    // port (offset 8 + 4 * index from the LMR extended capability base). For
+    // R_DSP_A1 and R_USP_F6, this is the port's own Physical Lane Number (PCIe
+    // 6.4 section 7.7.10). For retimer receivers (R_RTU_B2..R_RTD_E5), this is
+    // the controlling DSP's LMR slot index (not the retimer package pin).
+    // Populated only when it differs from lane_number (for example, on a
+    // degraded lane-reversed link); omitted when equal, on legacy outputs, or
+    // when the port lacks a valid LMR extended capability.
+    optional uint32 lmr_lane_index = 14;
   }
 }
