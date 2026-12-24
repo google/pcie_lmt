@@ -67,17 +67,40 @@ type linktest struct {
 
 // A port is a PCIe device that contains a bunch of lanes. It can be a USP or a DSP.
 type port struct {
-	dev           pci.Dev // PCI config access for the port.
-	isUSP         bool
-	width         uint32
-	maxWidth      uint32
-	gen           uint32
-	pcieCapOffset int32 // PCI EXP CAPABILITIES offset
-	lmrAddr       int32 // LMR capability address
-	testReady     bool  // The port is capable of LMR testing.
-	hasd          bool  // saved Hardware Autonomous Speed Disable state
-	hawd          bool  // saved Hardware Autonomous Width Disable state
-	speed         float64
+	dev             pci.Dev // PCI config access for the port.
+	isUSP           bool
+	width           uint32
+	maxWidth        uint32
+	gen             uint32
+	pcieCapOffset   int32 // PCI EXP CAPABILITIES offset
+	lmrAddr         int32 // LMR capability address
+	testReady       bool  // The port is capable of LMR testing.
+	notReadySymptom string
+	notReadyReason  string
+	hasd            bool // saved Hardware Autonomous Speed Disable state
+	hawd            bool // saved Hardware Autonomous Width Disable state
+	speed           float64
+}
+
+// isLMRReady reports whether p has a valid LMR Extended Capability offset and
+// has not been marked unready for margining.
+func (p *port) isLMRReady() bool {
+	return p != nil && p.lmrAddr >= pci.ExtCapStart && p.notReadyReason == ""
+}
+
+// genToSpeed converts a PCIe Current Link Speed encoding to bit rate in bps.
+// It returns (0, false) for speeds below Gen4 (16.0 GT/s), where LMR is unsupported.
+func genToSpeed(gen uint32) (float64, bool) {
+	switch gen {
+	case Speed16G:
+		return 16.0e9, true
+	case Speed32G:
+		return 32.0e9, true
+	case Speed64G:
+		return 64.0e9, true
+	default:
+		return 0.0, false
+	}
 }
 
 // A receiver is a port or a pseudo port on a retimer, where lanes are margined.
@@ -660,16 +683,9 @@ var getLinks = func(devs pci.Dev, cfg *lmtpb.LinkMargin) ([]*linktest, error) {
 					msg.WriteString(fmt.Sprintf(
 						"Info: %s: PCIEXP CAP offset=%x; PCI_EXP_LNKSTA_WIDTH=%d; PCI_EXP_LNKSTA_SPEED=%d  | ",
 						bdf, p.pcieCapOffset, p.width, p.gen))
-					switch p.gen {
-					case Speed16G:
-						p.speed = 16.0e9
-					case Speed32G:
-						p.speed = 32.0e9
-					case Speed64G:
-						p.speed = 64.0e9
-					default:
+					var ok bool
+					if p.speed, ok = genToSpeed(p.gen); !ok {
 						log.V(1).Infoln(bdf, " speed %d is not above gen4. Skipped.", p.gen)
-						p.speed = 0.0
 						p.testReady = false
 						lt.testReady = false
 					}
