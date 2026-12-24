@@ -40,6 +40,8 @@ type fakeEye struct {
 	errAt   map[uint16]bool // The offsets, including the direction bit, that return an error.
 	// statusAt overrides the status at the offsets, including the direction bit.
 	statusAt map[uint16]lmtpb.LinkMargin_Lane_MarginPoint_StatusEnum
+	// errCntAt overrides the error count at the offsets, including the direction bit.
+	errCntAt map[uint16]uint32
 	log      []string
 }
 
@@ -60,7 +62,7 @@ func (f *fakeEye) margin(offset uint16) (*lmtpb.LinkMargin_Lane_MarginPoint, err
 	if s, ok := f.statusAt[offset]; ok {
 		status = s
 	}
-	mp := &lmtpb.LinkMargin_Lane_MarginPoint{Steps: uint32(steps), Status: status}
+	mp := &lmtpb.LinkMargin_Lane_MarginPoint{Steps: uint32(steps), Status: status, ErrorCount: f.errCntAt[offset]}
 	if f.errAt[offset] {
 		return mp, fmt.Errorf("fake error at %s%d", sign, steps)
 	}
@@ -77,6 +79,8 @@ func never(uint16) bool { return false }
 func runAspect(t *aspect, margin marginFunc, msg *strings.Builder) {
 	if t.eyeSizeMode {
 		testEyeSize(t, margin, msg)
+	} else if t.eyeScanMode && t.untilFail && t.spec.GetSearchMode() == lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP {
+		scanBoundedExp(t, margin, msg)
 	} else {
 		scanEye(t, margin, msg)
 	}
@@ -697,5 +701,130 @@ func TestOutputEyeSizeArtifact(t *testing.T) {
 				t.Errorf("passing measurement value %v < validator %v", gotVal, *tc.wantVal)
 			}
 		})
+	}
+}
+
+func TestScanBoundedExp(t *testing.T) {
+	type stMap = map[uint16]lmtpb.LinkMargin_Lane_MarginPoint_StatusEnum
+	const (
+		sNAK   = lmtpb.LinkMargin_Lane_MarginPoint_S_NAK
+		sSetup = lmtpb.LinkMargin_Lane_MarginPoint_S_SETTING_UP
+	)
+	boundedSpec := &lmtpb.LinkMargin_TestSpec{SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}
+	testCases := []struct {
+		name        string
+		t           aspect
+		passPos     func(uint16) bool
+		passNeg     func(uint16) bool
+		statusAt    stMap
+		errCntAt    map[uint16]uint32
+		wantLog     string
+		wantCorners [2][2]int
+		wantAliased bool
+	}{
+		{name: "outward gallop and binary refine 32T capGrid 4", t: aspect{indDir: true, start: 1, target: 32, step: 1}, passPos: upTo(20), passNeg: upTo(9), wantLog: "+1 +2 +4 +8 +12 +16 +20 +24 +22 +21 -1 -2 -4 -8 -12 -10 -9", wantCorners: [2][2]int{{20, 21}, {9, 10}}},
+		{name: "127V capGrid 8 without independent directions", t: aspect{start: 1, target: 127, step: 1}, passPos: upTo(20), wantLog: "+1 +2 +4 +8 +16 +24 +20 +22 +21", wantCorners: [2][2]int{{20, 21}, {20, 21}}, wantAliased: true},
+		{name: "step 2 capGrid 4 enforces 8-step physical jump cap", t: aspect{start: 1, target: 127, step: 2}, passPos: upTo(35), wantLog: "+1 +3 +7 +15 +23 +31 +39 +35 +37", wantCorners: [2][2]int{{35, 37}, {35, 37}}, wantAliased: true},
+		{name: "edge braking on non-zero passing ErrCnt stops before high-offset cliff", t: aspect{start: 1, target: 64, step: 1}, passPos: func(s uint16) bool { return s <= 16 || s >= 20 }, errCntAt: map[uint16]uint32{16: 2}, wantLog: "+1 +2 +4 +8 +16 +17", wantCorners: [2][2]int{{16, 17}, {16, 17}}, wantAliased: true},
+		{name: "start 0 unseeded outward gallop and empty inward fallback", t: aspect{indDir: true, start: 0, target: 16, step: 1}, passPos: upTo(16), passNeg: never, wantLog: "+0 +1 +3 +5 +7 +9 +11 +13 +15 +16 -0", wantCorners: [2][2]int{{16, -1}, {-1, 0}}},
+		{name: "inward binary fallback on initial start fail", t: aspect{indDir: true, start: 8, target: 16, step: 1}, passPos: upTo(3), passNeg: never, wantLog: "+8 +3 +5 +4 -8 -3 -1 -0", wantCorners: [2][2]int{{3, 4}, {-1, 0}}},
+		{name: "start_offset mod step != 0 inward parity and non-divisible outward target", t: aspect{indDir: true, start: 5, target: 10, step: 2}, passPos: upTo(0), passNeg: upTo(20), wantLog: "+5 +1 +0 -5 -7 -9 -10", wantCorners: [2][2]int{{0, 1}, {10, -1}}},
+		{name: "fail-fast abort on NAK at start skips inward search", t: aspect{indDir: true, start: 6, target: 10, step: 1}, passPos: upTo(20), passNeg: upTo(7), statusAt: stMap{6: sNAK}, wantLog: "+6 -6 -7 -8", wantCorners: [2][2]int{{-1, 6}, {7, 8}}},
+		{name: "fail-fast abort on SETTING_UP during gallop skips binary refine", t: aspect{start: 1, target: 32, step: 1}, passPos: upTo(20), statusAt: stMap{8: sSetup}, wantLog: "+1 +2 +4 +8", wantCorners: [2][2]int{{4, 8}, {4, 8}}, wantAliased: true},
+		{name: "fail-fast abort on NAK during outward binary refine", t: aspect{start: 1, target: 32, step: 1}, passPos: upTo(8), statusAt: stMap{10: sNAK}, wantLog: "+1 +2 +4 +8 +12 +10", wantCorners: [2][2]int{{8, 10}, {8, 10}}, wantAliased: true},
+		{name: "fail-fast abort on NAK during inward binary search", t: aspect{start: 8, target: 16, step: 1}, passPos: upTo(2), statusAt: stMap{3: sNAK}, wantLog: "+8 +3", wantCorners: [2][2]int{{-1, 3}, {-1, 3}}, wantAliased: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.t.dirmask = TimingDirMask
+			tc.t.eyeScanMode = true
+			tc.t.untilFail = true
+			tc.t.spec = boundedSpec
+			f := &fakeEye{t: t, passPos: tc.passPos, passNeg: tc.passNeg, statusAt: tc.statusAt, errCntAt: tc.errCntAt}
+			var msg strings.Builder
+			runAspect(&tc.t, f.margin, &msg)
+			if got := strings.Join(f.log, " "); got != tc.wantLog {
+				t.Errorf("runAspect() margined %q, want %q", got, tc.wantLog)
+			}
+			if got := corners(&tc.t); got != tc.wantCorners {
+				t.Errorf("runAspect() corners = %v, want %v", got, tc.wantCorners)
+			}
+			if aliased := tc.t.mp[pos] == tc.t.mp[neg]; aliased != tc.wantAliased {
+				t.Errorf("runAspect() aliased = %t, want %t", aliased, tc.wantAliased)
+			}
+		})
+	}
+}
+
+func TestBoundedExpIndErrorSamplerGuard(t *testing.T) {
+	spec := &lmtpb.LinkMargin_TestSpec{
+		Receiver:    lmtpb.LinkMargin_R_DSP_A1.Enum(),
+		StartOffset: proto.Uint32(1),
+		Step:        proto.Uint32(1),
+		ErrorLimit:  4,
+		SearchMode:  lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum(),
+	}
+	t.Run("hard error without IndErrorSampler writes no margin commands", func(t *testing.T) {
+		f := newFakeLMR(map[uint32]laneEye{0: {tPos: upTo(8), tNeg: upTo(6)}})
+		f.install(t)
+		r := newFakeReceiver(1, false)
+		r.lanes[0].Tspec = proto.Clone(spec).(*lmtpb.LinkMargin_TestSpec)
+		r.rxwg.Add(1)
+		err := r.lanes[0].MarginLane()
+		if err == nil || !strings.Contains(err.Error(), "SEARCH_MODE_BOUNDED_EXP requires independent error sampler") {
+			t.Errorf("MarginLane() = %v, want IndErrorSampler hard error", err)
+		}
+		if r.lanes[0].lane != nil {
+			t.Errorf("MarginLane() gathered lane on hard error, want nil")
+		}
+		if got := f.laneTrace(0); !slices.Equal(got, paramCmds) {
+			t.Errorf("MarginLane() wrote %q, want only paramCmds", got)
+		}
+	})
+	t.Run("succeeds with IndErrorSampler", func(t *testing.T) {
+		f := newFakeLMR(map[uint32]laneEye{0: {tPos: upTo(20), tNeg: upTo(12)}})
+		f.caps[RptControlCapabilities] |= MskIndErrorSampler
+		f.caps[RptNumTimingSteps] = 32
+		f.install(t)
+		r := newFakeReceiver(1, true)
+		r.lanes[0].Tspec = proto.Clone(spec).(*lmtpb.LinkMargin_TestSpec)
+		r.rxwg.Add(1)
+		if err := r.lanes[0].MarginLane(); err != nil {
+			t.Fatalf("MarginLane() = %v, want nil", err)
+		}
+		if got := r.lanes[0].GatherResult(); got.GetEyeWidth() != 0.5 {
+			t.Errorf("GatherResult() = %v, want EyeWidth 0.5", got)
+		}
+		gotProbes := slices.DeleteFunc(f.laneTrace(0), func(cmd string) bool { return !strings.HasPrefix(cmd, "T") })
+		wantProbes := []string{
+			"T+1", "T+2", "T+4", "T+8", "T+12", "T+16", "T+20", "T+24", "T+22", "T+21",
+			"T-1", "T-2", "T-4", "T-8", "T-12", "T-16", "T-14", "T-13",
+		}
+		if !slices.Equal(gotProbes, wantProbes) {
+			t.Errorf("MarginLane() probed %q, want gallop trace %q", gotProbes, wantProbes)
+		}
+	})
+}
+
+func TestEyeSizeThirdPassReprobeKeepsValidCorners(t *testing.T) {
+	// Simulate 1st pass +5 passing, neg passing -3, then 3rd-pass re-probe seeing +5 fail
+	// and +4 pass; keeping aspect.record() ensures pass (4) < fail (5), never fail <= pass.
+	pos5Calls := 0
+	a := aspect{indDir: true, eyeSizeMode: true, steps: 10, start: 10, step: 1, dirmask: TimingDirMask}
+	f := &fakeEye{
+		t: t,
+		passPos: func(steps uint16) bool {
+			if steps == 5 {
+				pos5Calls++
+				return pos5Calls == 1
+			}
+			return steps <= 4
+		},
+		passNeg: upTo(3),
+	}
+	var msg strings.Builder
+	testEyeSize(&a, f.margin, &msg)
+	if got, want := corners(&a), [2][2]int{{4, 5}, {3, 4}}; got != want {
+		t.Errorf("testEyeSize() 3rd-pass corners = %v, want %v", got, want)
 	}
 }

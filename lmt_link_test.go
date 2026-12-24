@@ -811,3 +811,101 @@ func TestGatherResultLmrLaneIndex(t *testing.T) {
 		}
 	})
 }
+
+func TestMarginLinksBoundedExp(t *testing.T) {
+	testCases := []struct {
+		name     string
+		aspect   lmtpb.LinkMargin_MarginAspectEnum
+		mode     lmtpb.LinkMargin_TestSpec_SearchMode
+		wantFail bool
+	}{
+		{"M_TIMING bounded_exp fail-closed", lmtpb.LinkMargin_M_TIMING, lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP, true},
+		{"M_VOLTAGE bounded_exp fail-closed", lmtpb.LinkMargin_M_VOLTAGE, lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP, true},
+		{"M_TIMING linear succeeds", lmtpb.LinkMargin_M_TIMING, lmtpb.LinkMargin_TestSpec_SEARCH_MODE_LINEAR, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeLMR(map[uint32]laneEye{0: {tPos: upTo(1), tNeg: upTo(1)}, 1: {tPos: upTo(1), tNeg: upTo(1)}})
+			f.install(t)
+			ocp := captureOCP(t)
+			origStart, origEnd, origLts := testRunStart, testRunEnd, lts
+			origScan, origValid, origGetLinks := pciScanDevices, pciDevValid, getLinks
+			t.Cleanup(func() {
+				testRunStart, testRunEnd, lts = origStart, origEnd, origLts
+				pciScanDevices, pciDevValid, getLinks = origScan, origValid, origGetLinks
+			})
+
+			cfg := &lmtpb.LinkMargin{
+				LinkTarget: &lmtpb.PcieLinkTarget{AllLinks: proto.Bool(true)},
+				TestSpecs: []*lmtpb.LinkMargin_TestSpec{{
+					Receiver:    lmtpb.LinkMargin_R_DSP_A1.Enum(),
+					Aspect:      tc.aspect.Enum(),
+					StartOffset: proto.Uint32(1),
+					Step:        proto.Uint32(1),
+					ErrorLimit:  4,
+					SearchMode:  tc.mode.Enum(),
+				}},
+			}
+			lt := &linktest{
+				usp:       &port{width: 2, lmrAddr: fakeLMRAddr, speed: 16e9},
+				dsp:       &port{width: 2, lmrAddr: fakeLMRAddr, speed: 16e9},
+				pb:        proto.Clone(cfg).(*lmtpb.LinkMargin),
+				testReady: true,
+				wg:        new(sync.WaitGroup),
+			}
+			OcpInit(ocpPipe, "pcie_lmt", "test", "lmt", cfg)
+			pciScanDevices = func() pci.Dev { return pci.Dev{} }
+			pciDevValid = func(pci.Dev) bool { return true }
+			getLinks = func(pci.Dev, *lmtpb.LinkMargin) ([]*linktest, error) { return []*linktest{lt}, nil }
+
+			err := MarginLinks(cfg)
+			if closeErr := ocpPipe.Close(); !errors.Is(closeErr, os.ErrClosed) {
+				t.Errorf("ocpPipe.Close() after MarginLinks() = %v, want os.ErrClosed", closeErr)
+			}
+			var gotErr *ocppb.Error
+			var gotEnd *ocppb.TestRunEnd
+			sawStepStart := false
+			for line := range strings.SplitSeq(strings.TrimSpace(ocp()), "\n") {
+				arti := &ocppb.OutputArtifact{}
+				if uErr := protojson.Unmarshal([]byte(line), arti); uErr != nil {
+					t.Fatalf("protojson.Unmarshal(%q) failed: %v", line, uErr)
+				}
+				sawStepStart = sawStepStart || arti.GetTestStepArtifact().GetTestStepStart() != nil
+				if e := arti.GetTestRunArtifact().GetError(); e != nil {
+					gotErr = e
+				}
+				if end := arti.GetTestRunArtifact().GetTestRunEnd(); end != nil {
+					gotEnd = end
+				}
+			}
+			if !tc.wantFail {
+				if err != nil {
+					t.Fatalf("MarginLinks() = %v, want nil", err)
+				}
+				if len(lt.pb.GetReceiverLanes()) != 2 || !sawStepStart || gotErr != nil {
+					t.Errorf("linear MarginLinks() = (lanes=%d, stepStart=%t, err=%v), want (2, true, nil)", len(lt.pb.GetReceiverLanes()), sawStepStart, gotErr)
+				}
+				if gotEnd.GetStatus() != ocppb.TestRunEnd_COMPLETE || gotEnd.GetResult() != ocppb.TestRunEnd_PASS {
+					t.Errorf("OCP TestRunEnd = %v, want (COMPLETE, PASS)", gotEnd)
+				}
+				return
+			}
+			const wantMsg = "SEARCH_MODE_BOUNDED_EXP requires independent error sampler"
+			if err == nil || !strings.Contains(err.Error(), wantMsg) {
+				t.Fatalf("MarginLinks() = %v, want error containing %q", err, wantMsg)
+			}
+			if !strings.Contains(lt.pb.GetMessage(), wantMsg) || len(lt.pb.GetReceiverLanes()) != 0 {
+				t.Errorf("link pb = (message=%q, lanes=%d), want diagnostic message and 0 lanes", lt.pb.GetMessage(), len(lt.pb.GetReceiverLanes()))
+			}
+			if trace := f.globalTrace(); len(trace) == 0 || slices.ContainsFunc(trace, func(cmd string) bool { return cmd != "L0:Report:0x88" }) {
+				t.Errorf("unexpected trace before fail-closed abort: %v", trace)
+			}
+			if sawStepStart || gotErr.GetSymptom() != "pcie-bounded-exp-unsupported" {
+				t.Errorf("OCP artifacts = (stepStart=%t, err=%v), want (false, pcie-bounded-exp-unsupported)", sawStepStart, gotErr)
+			}
+			if gotEnd.GetStatus() != ocppb.TestRunEnd_ERROR || gotEnd.GetResult() != ocppb.TestRunEnd_NOT_APPLICABLE {
+				t.Errorf("OCP TestRunEnd = %v, want (ERROR, NOT_APPLICABLE)", gotEnd)
+			}
+		})
+	}
+}

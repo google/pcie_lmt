@@ -19,6 +19,7 @@ package lanemargintest
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -438,6 +439,10 @@ func (ln *Lane) testAspect(t *aspect, msg *strings.Builder, endTurn func()) erro
 		}
 		return nil
 	}
+	boundedExp := t.eyeScanMode && t.untilFail && t.spec.GetSearchMode() == lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP
+	if boundedExp && !ln.param.GetIndErrorSampler() {
+		return fmt.Errorf("%s: SEARCH_MODE_BOUNDED_EXP requires independent error sampler", ln.laneRepr())
+	}
 	ln.setupLaneValidators(t)
 	err := ln.setErrLimit(t, msg)
 	if err != nil {
@@ -451,6 +456,8 @@ func (ln *Lane) testAspect(t *aspect, msg *strings.Builder, endTurn func()) erro
 	}
 	if t.eyeSizeMode {
 		testEyeSize(t, margin, msg)
+	} else if boundedExp {
+		scanBoundedExp(t, margin, msg)
 	} else {
 		scanEye(t, margin, msg)
 	}
@@ -622,14 +629,129 @@ func marginAt(margin marginFunc, offset uint16, msg *strings.Builder) (*lmtpb.Li
 }
 
 // record stores mp as the passing or failing point on the side (pos or neg), overwriting any
-// previous one. Callers that must keep the first failing point (scanEye) check t.mp[side][fail]
-// before calling it.
+// previous one. Kept for testEyeSize so a 3rd-pass re-probe updates corners consistently.
 func (t *aspect) record(side int, mp *lmtpb.LinkMargin_Lane_MarginPoint, passed bool) {
 	pf := fail
 	if passed {
 		pf = pass
 	}
 	t.mp[side][pf] = mp
+}
+
+// recordEyeScan retains the highest-step passing point (>=) and lowest-step failing point (<=)
+// on side, supporting both linear and non-monotonic eye scans.
+func (t *aspect) recordEyeScan(side int, mp *lmtpb.LinkMargin_Lane_MarginPoint, passed bool) {
+	if passed {
+		if t.mp[side][pass] == nil || mp.GetSteps() >= t.mp[side][pass].GetSteps() {
+			t.mp[side][pass] = mp
+		}
+		return
+	}
+	if t.mp[side][fail] == nil || mp.GetSteps() <= t.mp[side][fail].GetSteps() {
+		t.mp[side][fail] = mp
+	}
+}
+
+// isValidScanStatus reports whether status is a normal pass or error-out margining outcome.
+func isValidScanStatus(status lmtpb.LinkMargin_Lane_MarginPoint_StatusEnum) bool {
+	return status == lmtpb.LinkMargin_Lane_MarginPoint_S_MARGINING ||
+		status == lmtpb.LinkMargin_Lane_MarginPoint_S_ERROR_OUT
+}
+
+// buildBoundedExpGrids returns the start-anchored outward grid [start, ..., target] and
+// ascending inward grid [0, ..., start-step] for bounded exponential eye exploration.
+func buildBoundedExpGrids(start, target, step uint16) (outward, inward []uint16) {
+	for off := start; ; {
+		outward = append(outward, off)
+		if off >= target {
+			break
+		}
+		off = uint16(min(uint32(off)+uint32(step), uint32(target)))
+	}
+	for off := start; off > 0; {
+		off -= min(off, step)
+		inward = append(inward, off)
+	}
+	slices.Reverse(inward)
+	return outward, inward
+}
+
+// scanBoundedExp explores pass/fail boundaries with a capped exponential outward gallop
+// (falling back to inward binary search if start fails) and binary refinement.
+func scanBoundedExp(t *aspect, margin marginFunc, msg *strings.Builder) {
+	step := max(uint16(1), t.step)
+	outward, inward := buildBoundedExpGrids(t.start, t.target, step)
+	// Cap jump size at 8 physical steps and 1/8 of the outward grid.
+	capGrid := max(1, min(8/int(step), len(outward)/8))
+
+	scanBoundedExpSide(t, margin, pos, outward, inward, capGrid, msg)
+	if t.indDir {
+		scanBoundedExpSide(t, margin, neg, outward, inward, capGrid, msg)
+	}
+}
+
+func scanBoundedExpSide(t *aspect, margin marginFunc, side int, outward, inward []uint16, capGrid int, msg *strings.Builder) {
+	var dir uint16
+	if side == neg {
+		dir = t.dirmask
+	}
+	probe := func(steps uint16) (*lmtpb.LinkMargin_Lane_MarginPoint, bool, bool) {
+		mp, passed := marginAt(margin, steps|dir, msg)
+		t.recordEyeScan(side, mp, passed)
+		if !t.indDir {
+			t.recordEyeScan(neg, mp, passed)
+		}
+		return mp, passed, isValidScanStatus(mp.GetStatus())
+	}
+	binaryRefine := func(grid []uint16) {
+		for lo, hi := 0, len(grid)-1; lo <= hi; {
+			mid := lo + (hi-lo)/2
+			_, midPass, midValid := probe(grid[mid])
+			if !midValid {
+				return
+			}
+			if midPass {
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+	}
+
+	// Step 1: Probe start offset; if it fails, binary search inward to 0.
+	_, startPass, startValid := probe(outward[0])
+	if !startValid {
+		return
+	}
+	if !startPass {
+		binaryRefine(inward)
+		return
+	}
+
+	// Step 2: Gallop outward with capped doubling, braking to 1 on non-zero errors.
+	lastPassIdx, firstFailIdx, curStep := 0, -1, 1
+	for lastPassIdx < len(outward)-1 {
+		nextIdx := min(len(outward)-1, lastPassIdx+curStep)
+		mp, nextPass, nextValid := probe(outward[nextIdx])
+		if !nextValid {
+			return
+		}
+		if !nextPass {
+			firstFailIdx = nextIdx
+			break
+		}
+		lastPassIdx = nextIdx
+		if mp.GetErrorCount() > 0 {
+			curStep = 1
+		} else {
+			curStep = min(capGrid, curStep*2)
+		}
+	}
+
+	// Step 3: Binary-refine the first failing outward bracket.
+	if firstFailIdx >= 0 {
+		binaryRefine(outward[lastPassIdx+1 : firstFailIdx])
+	}
 }
 
 // scanEye iterates through margin offsets to find the pass/fail boundaries.
@@ -643,7 +765,7 @@ func scanEye(t *aspect, margin marginFunc, msg *strings.Builder) {
 		// Theoretically, IndErrorSampler avoids it. However, it's not true on some retimer devices.
 		if t.mp[pos][fail] == nil {
 			mp, passPos = marginAt(margin, offset, msg)
-			t.record(pos, mp, passPos)
+			t.recordEyeScan(pos, mp, passPos)
 		}
 
 		passNeg := passPos
@@ -651,7 +773,7 @@ func scanEye(t *aspect, margin marginFunc, msg *strings.Builder) {
 			if t.indDir { // if independent left/right or up/down, tests the negative side.
 				mp, passNeg = marginAt(margin, offset|t.dirmask, msg)
 			}
-			t.record(neg, mp, passNeg)
+			t.recordEyeScan(neg, mp, passNeg)
 		}
 
 		if offset >= t.target || (t.untilFail && !passPos && !passNeg) {

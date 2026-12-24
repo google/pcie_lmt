@@ -643,6 +643,17 @@ func TestValidateTestSpecs(t *testing.T) {
 		{"positive Inf eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.Inf(1)))}}, "invalid eye_size"},
 		{"negative Inf eye_size", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(float32(math.Inf(-1)))}}, "invalid eye_size"},
 		{"multi-spec index wrapping", []*lmtpb.LinkMargin_TestSpec{{EyeSize: proto.Float32(0.4)}, {EyeSize: proto.Float32(-0.1)}}, "test_specs[1]: invalid eye_size"},
+		{"linear mode on retimer allowed", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_RTU_B2.Enum(), TargetOffset: proto.Uint32(4), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_LINEAR.Enum()}}, ""},
+		{"bounded_exp DSP until-fail valid", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_DSP_A1.Enum(), StartOffset: proto.Uint32(1), EyeSize: proto.Float32(0.2), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, ""},
+		{"bounded_exp USP until-fail valid", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_USP_F6.Enum(), StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, ""},
+		{"unknown search_mode rejected", []*lmtpb.LinkMargin_TestSpec{{StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SearchMode(99).Enum()}}, "unknown search_mode"},
+		{"bounded_exp missing start_offset rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_DSP_A1.Enum(), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "requires start_offset"},
+		{"bounded_exp eye_size only rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_DSP_A1.Enum(), EyeSize: proto.Float32(0.4), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "requires start_offset"},
+		{"bounded_exp target_offset rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_DSP_A1.Enum(), StartOffset: proto.Uint32(1), TargetOffset: proto.Uint32(10), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "cannot be used with target_offset"},
+		{"bounded_exp R_RTU_B2 rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_RTU_B2.Enum(), StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "not supported on retimer"},
+		{"bounded_exp R_RTD_C3 rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_RTD_C3.Enum(), StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "not supported on retimer"},
+		{"bounded_exp R_RTU_D4 rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_RTU_D4.Enum(), StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "not supported on retimer"},
+		{"bounded_exp R_RTD_E5 rejected", []*lmtpb.LinkMargin_TestSpec{{Receiver: lmtpb.LinkMargin_R_RTD_E5.Enum(), StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}}, "not supported on retimer"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -656,19 +667,21 @@ func TestValidateTestSpecs(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, content string
-		isJSON        bool
+		name, content, wantErr string
+		isJSON                 bool
 	}{
-		{"ReadLinkMargin pbtxt rejects invalid eye_size", `test_specs: { eye_size: -0.1 }`, false},
-		{"ReadLinkMargin JSON rejects invalid eye_size", `{"test_specs": [{"eye_size": -0.1}]}`, true},
+		{"ReadLinkMargin pbtxt rejects invalid eye_size", `test_specs: { eye_size: -0.1 }`, "test_specs[0]: invalid eye_size", false},
+		{"ReadLinkMargin JSON rejects invalid eye_size", `{"test_specs": [{"eye_size": -0.1}]}`, "test_specs[0]: invalid eye_size", true},
+		{"ReadLinkMargin pbtxt rejects bounded_exp on retimer", `test_specs: { receiver: R_RTU_B2 start_offset: 1 search_mode: SEARCH_MODE_BOUNDED_EXP }`, "not supported on retimer", false},
+		{"ReadLinkMargin JSON rejects bounded_exp with target_offset", `{"test_specs": [{"receiver": "R_DSP_A1", "start_offset": 1, "target_offset": 5, "search_mode": "SEARCH_MODE_BOUNDED_EXP"}]}`, "cannot be used with target_offset", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fn := filepath.Join(t.TempDir(), "spec")
 			if err := os.WriteFile(fn, []byte(tc.content), 0644); err != nil {
 				t.Fatalf("os.WriteFile() failed: %v", err)
 			}
-			if _, err := ReadLinkMargin(fn, tc.isJSON); err == nil || !strings.Contains(err.Error(), "test_specs[0]: invalid eye_size") {
-				t.Errorf("ReadLinkMargin(isJSON=%t) = %v, want invalid eye_size error", tc.isJSON, err)
+			if _, err := ReadLinkMargin(fn, tc.isJSON); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("ReadLinkMargin(isJSON=%t) = %v, want error containing %q", tc.isJSON, err, tc.wantErr)
 			}
 		})
 	}
@@ -709,5 +722,34 @@ func TestGetLinksSkipsUnlistedUSP(t *testing.T) {
 		if len(got) != 0 || err != nil {
 			t.Errorf("getLinks(%v) = (%v, %v), want ([], nil)", cfg, got, err)
 		}
+	}
+}
+
+func TestConvertToHTMLBoundedExp(t *testing.T) {
+	orig := lmts
+	t.Cleanup(func() { lmts = orig })
+	bounded := &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_BOUNDED_EXP.Enum()}
+	linear := &lmtpb.LinkMargin_TestSpec{StartOffset: proto.Uint32(1), SearchMode: lmtpb.LinkMargin_TestSpec_SEARCH_MODE_LINEAR.Enum()}
+	for _, tc := range []struct {
+		name string
+		lm   *lmtpb.LinkMargin
+		want bool
+	}{
+		{"linear omitted", &lmtpb.LinkMargin{TestSpecs: []*lmtpb.LinkMargin_TestSpec{linear}, ReceiverLanes: []*lmtpb.LinkMargin_Lane{{Receiver: lmtpb.LinkMargin_R_DSP_A1, Tspec: linear}}}, false},
+		{"link test_specs bounded_exp", &lmtpb.LinkMargin{TestSpecs: []*lmtpb.LinkMargin_TestSpec{bounded}}, true},
+		{"lane tspec bounded_exp", &lmtpb.LinkMargin{ReceiverLanes: []*lmtpb.LinkMargin_Lane{{Receiver: lmtpb.LinkMargin_R_DSP_A1, Tspec: bounded}}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lmts = &lmtpb.LinkMarginTest{LinkMargin: []*lmtpb.LinkMargin{tc.lm}}
+			fn := filepath.Join(t.TempDir(), "report.html")
+			ConvertToHTML(fn)
+			raw, err := os.ReadFile(fn)
+			if err != nil {
+				t.Fatalf("os.ReadFile() failed: %v", err)
+			}
+			if got := strings.Contains(string(raw), "Bounded Exponential Search"); got != tc.want {
+				t.Errorf("ConvertToHTML() contains Bounded Exponential Search = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
