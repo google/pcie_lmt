@@ -325,6 +325,18 @@ func TestCreateReceiverLaneReversal(t *testing.T) {
 				if ln.addr != wantAddr {
 					t.Errorf("lanes[%d].addr = %#x, want %#x (reg lane %d)", i, ln.addr, wantAddr, wantRegLane)
 				}
+				if !ln.hasLMRLaneIndex || ln.lmrLaneIndex != uint32(wantRegLane) {
+					t.Errorf("lanes[%d] LMR index = (%d, %t), want (%d, true)", i, ln.lmrLaneIndex, ln.hasLMRLaneIndex, wantRegLane)
+				}
+				ln.lane = &lmtpb.LinkMargin_Lane{}
+				gotIdx := ln.GatherResult().LmrLaneIndex
+				if tc.wantReversed && wantRegLane != i {
+					if gotIdx == nil || *gotIdx != uint32(wantRegLane) {
+						t.Errorf("lanes[%d].GatherResult().LmrLaneIndex = %v, want %d", i, gotIdx, wantRegLane)
+					}
+				} else if gotIdx != nil {
+					t.Errorf("lanes[%d].GatherResult().LmrLaneIndex = %d, want nil", i, *gotIdx)
+				}
 			}
 			if tc.wantProbedLane != nil {
 				probed := len(f.laneTrace(*tc.wantProbedLane)) > 0
@@ -652,4 +664,150 @@ func TestDiagnoseLanes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGatherResultLmrLaneIndex(t *testing.T) {
+	testCases := []struct {
+		name           string
+		init           bool
+		lmrAddr        int32
+		laneNumber     int
+		remap          bool
+		remapLane      int
+		staleLmrIndex  *uint32
+		wantLaneNumber uint32
+		wantLmrIndex   *uint32
+	}{
+		{
+			name:           "normal lane 0",
+			init:           true,
+			lmrAddr:        pci.ExtCapStart,
+			laneNumber:     0,
+			wantLaneNumber: 0,
+		},
+		{
+			name:           "normal non-zero lane",
+			init:           true,
+			lmrAddr:        pci.ExtCapStart,
+			laneNumber:     3,
+			wantLaneNumber: 3,
+		},
+		{
+			name:           "remapped lane",
+			init:           true,
+			lmrAddr:        pci.ExtCapStart,
+			laneNumber:     0,
+			remap:          true,
+			remapLane:      15,
+			wantLaneNumber: 0,
+			wantLmrIndex:   proto.Uint32(15),
+		},
+		{
+			name:           "remapped lane to 0",
+			init:           true,
+			lmrAddr:        pci.ExtCapStart,
+			laneNumber:     7,
+			remap:          true,
+			remapLane:      0,
+			wantLaneNumber: 7,
+			wantLmrIndex:   proto.Uint32(0),
+		},
+		{
+			name:           "last fitting slot in extended config space",
+			init:           true,
+			lmrAddr:        pci.ExtConfigSpaceSize - 12,
+			laneNumber:     1,
+			remap:          true,
+			remapLane:      0,
+			wantLaneNumber: 1,
+			wantLmrIndex:   proto.Uint32(0),
+		},
+		{
+			name:           "missing LMR",
+			init:           true,
+			lmrAddr:        0,
+			laneNumber:     0,
+			remap:          true,
+			remapLane:      15,
+			wantLaneNumber: 0,
+		},
+		{
+			name:           "just below ExtCapStart",
+			init:           true,
+			lmrAddr:        pci.ExtCapStart - 4,
+			laneNumber:     0,
+			remap:          true,
+			remapLane:      15,
+			wantLaneNumber: 0,
+		},
+		{
+			name:           "register exceeding ExtConfigSpaceSize",
+			init:           true,
+			lmrAddr:        pci.ExtConfigSpaceSize - 12,
+			laneNumber:     0,
+			remap:          true,
+			remapLane:      1,
+			wantLaneNumber: 0,
+		},
+		{
+			name:           "uninitialized lane",
+			laneNumber:     2,
+			wantLaneNumber: 2,
+		},
+		{
+			name:           "reused proto clears stale LmrLaneIndex",
+			init:           true,
+			lmrAddr:        pci.ExtCapStart,
+			laneNumber:     0,
+			staleLmrIndex:  proto.Uint32(15),
+			wantLaneNumber: 0,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := &Lane{laneNumber: uint32(tc.laneNumber), lane: &lmtpb.LinkMargin_Lane{}}
+			if tc.init {
+				ln.Init(&lmtpb.LinkMargin{}, pci.Dev{}, tc.laneNumber, tc.lmrAddr,
+					lmtpb.LinkMargin_R_DSP_A1, 16e9, nil, nil, &receiver{})
+				if tc.remap {
+					ln.setLMRLane(tc.lmrAddr, tc.remapLane)
+				}
+				ln.lane = &lmtpb.LinkMargin_Lane{LmrLaneIndex: tc.staleLmrIndex}
+			}
+			got := ln.GatherResult()
+			if got == nil {
+				t.Fatalf("GatherResult() = nil, want non-nil")
+			}
+			if got.LaneNumber != tc.wantLaneNumber {
+				t.Errorf("GatherResult().LaneNumber = %d, want %d", got.LaneNumber, tc.wantLaneNumber)
+			}
+			if tc.wantLmrIndex == nil {
+				if got.LmrLaneIndex != nil {
+					t.Errorf("GatherResult().LmrLaneIndex = %d, want nil", *got.LmrLaneIndex)
+				}
+				return
+			}
+			if got.LmrLaneIndex == nil {
+				t.Fatalf("GatherResult().LmrLaneIndex = nil, want %d", *tc.wantLmrIndex)
+			}
+			if *got.LmrLaneIndex != *tc.wantLmrIndex {
+				t.Errorf("GatherResult().LmrLaneIndex = %d, want %d", *got.LmrLaneIndex, *tc.wantLmrIndex)
+			}
+		})
+	}
+	t.Run("out-of-range remap clears previous valid slot", func(t *testing.T) {
+		ln := &Lane{}
+		ln.Init(&lmtpb.LinkMargin{}, pci.Dev{}, 0, pci.ExtCapStart,
+			lmtpb.LinkMargin_R_DSP_A1, 16e9, nil, nil, &receiver{})
+		ln.setLMRLane(pci.ExtCapStart, 15)
+		ln.lane = &lmtpb.LinkMargin_Lane{}
+		if got := ln.GatherResult().LmrLaneIndex; got == nil || *got != 15 {
+			t.Fatalf("before invalid remap: GatherResult().LmrLaneIndex = %v, want 15", got)
+		}
+		ln.setLMRLane(pci.ExtConfigSpaceSize-12, 1)
+		ln.lane = &lmtpb.LinkMargin_Lane{}
+		if got := ln.GatherResult().LmrLaneIndex; got != nil {
+			t.Errorf("after invalid remap: GatherResult().LmrLaneIndex = %d, want nil", *got)
+		}
+	})
 }

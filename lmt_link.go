@@ -263,7 +263,7 @@ func createReceiver(lt *linktest, rxEnum lmtpb.LinkMargin_ReceiverEnum, dspLnkSt
 					rxpt.parallel = parallel
 					err = nil
 					for i, ln := range rxpt.lanes {
-						ln.addr = lmrLaneAddr(rxpt.port.lmrAddr, topLane-i)
+						ln.setLMRLane(rxpt.port.lmrAddr, topLane-i)
 					}
 					info := fmt.Sprintf("Info: %s: Lane reversal detected (width=%d, max_width=%d); logical lanes 0..%d map to LMR registers %d..%d | ",
 						rxpt.rxRepr(), rxpt.port.width, rxpt.port.maxWidth, rxpt.port.width-1, topLane, topLane-int(rxpt.port.width)+1)
@@ -382,6 +382,12 @@ func (ln *Lane) GatherResult() *lmtpb.LinkMargin_Lane {
 		return nil
 	}
 	ln.lane.LaneNumber = ln.laneNumber
+	if ln.hasLMRLaneIndex && ln.lmrLaneIndex != ln.laneNumber {
+		idx := ln.lmrLaneIndex
+		ln.lane.LmrLaneIndex = &idx
+	} else {
+		ln.lane.LmrLaneIndex = nil
+	}
 	ln.lane.Receiver = ln.rec
 	if ln.Tspec != nil {
 		ln.lane.Tspec = ln.Tspec
