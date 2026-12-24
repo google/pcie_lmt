@@ -155,6 +155,16 @@ const (
 	ExtCapIDDVSEC = 0x0023
 	// ExtCapIDLMR is the Lane Margining at the Receiver Extended Capability ID (Section 7.7.10.1).
 	ExtCapIDLMR = 0x0027
+	// LMRPortCap is the Margining Port Capabilities register offset within LMR Extended Capability (16-bit, Section 7.7.10.2).
+	LMRPortCap = 0x04
+	// LMRPortCapDriverSW is the Margining uses Driver Software bit (bit 0) in Margining Port Capabilities.
+	LMRPortCapDriverSW = 0x0001
+	// LMRPortSta is the Margining Port Status register offset within LMR Extended Capability (16-bit, Section 7.7.10.3).
+	LMRPortSta = 0x06
+	// LMRPortStaReady is the Margining Ready bit (bit 0) in Margining Port Status.
+	LMRPortStaReady = 0x0001
+	// LMRPortStaSWReady is the Margining Software Ready bit (bit 1) in Margining Port Status.
+	LMRPortStaSWReady = 0x0002
 
 	// SecLnkCtl3 is the Link Control 3 register offset within Secondary PCI Express Extended Capability (32-bit, Section 7.7.3.2).
 	SecLnkCtl3 = 0x04

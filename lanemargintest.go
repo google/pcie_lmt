@@ -67,17 +67,25 @@ type linktest struct {
 
 // A port is a PCIe device that contains a bunch of lanes. It can be a USP or a DSP.
 type port struct {
-	dev           pci.Dev // PCI config access for the port.
-	isUSP         bool
-	width         uint32
-	maxWidth      uint32
-	gen           uint32
-	pcieCapOffset int32 // PCI EXP CAPABILITIES offset
-	lmrAddr       int32 // LMR capability address
-	testReady     bool  // The port is capable of LMR testing.
-	hasd          bool  // saved Hardware Autonomous Speed Disable state
-	hawd          bool  // saved Hardware Autonomous Width Disable state
-	speed         float64
+	dev             pci.Dev // PCI config access for the port.
+	isUSP           bool
+	width           uint32
+	maxWidth        uint32
+	gen             uint32
+	pcieCapOffset   int32 // PCI EXP CAPABILITIES offset
+	lmrAddr         int32 // LMR capability address
+	testReady       bool  // The port is capable of LMR testing.
+	notReadySymptom string
+	notReadyReason  string
+	hasd            bool // saved Hardware Autonomous Speed Disable state
+	hawd            bool // saved Hardware Autonomous Width Disable state
+	speed           float64
+}
+
+// isLMRReady reports whether p has a valid LMR Extended Capability offset and
+// has not been marked unready for margining.
+func (p *port) isLMRReady() bool {
+	return p != nil && p.lmrAddr >= pci.ExtCapStart && p.notReadyReason == ""
 }
 
 // A receiver is a port or a pseudo port on a retimer, where lanes are margined.

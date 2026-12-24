@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	log "github.com/golang/glog"
 	structpb "google.golang.org/protobuf/types/known/structpb"
@@ -35,6 +36,13 @@ import (
 // Disclaimer: The terms here are not strictly following the PCIe terminology for legacy and
 //             implementation reasons.
 
+// marginReadyTimeout and marginReadyPollInterval bound polling of Margining
+// Ready (PCIe 6.4 Section 7.7.10.3, Table 7-114). Tests may shorten them.
+var (
+	marginReadyTimeout      = 100 * time.Millisecond
+	marginReadyPollInterval = time.Millisecond
+)
+
 // marginLink margins the link according to the TestSpecs, one receiver at a time, in Receiver
 // Number order. Each receiver margins its lanes in parallel or in turn.
 func (lt *linktest) marginLink() error {
@@ -47,17 +55,41 @@ func (lt *linktest) marginLink() error {
 	// Reads if retimer presents
 	addr := lt.dsp.pcieCapOffset + pci.ExpLnkSta2
 	val := readWord(lt.dsp.dev, addr)
-	// Receiver ports and lanes initialization
+	targeted := targetedReceivers(cfg.GetTestSpecs())
+	// Verify Margining Ready once per targeted port before any LMR Lane Control writes
+	// (PCIe 6.4 Section 7.7.10.3, Table 7-114). Skip DSP polling if only absent
+	// retimer receivers are targeted.
+	retimer0 := (val & pci.ExpLnkSta2Retimer) != 0
+	retimer1 := (val & pci.ExpLnkSta2TwoRetimers) != 0
+	dspTargeted := targeted[lmtpb.LinkMargin_R_DSP_A1] ||
+		(retimer0 && (targeted[lmtpb.LinkMargin_R_RTU_B2] || targeted[lmtpb.LinkMargin_R_RTD_C3])) ||
+		(retimer1 && (targeted[lmtpb.LinkMargin_R_RTU_D4] || targeted[lmtpb.LinkMargin_R_RTD_E5]))
+	if dspTargeted {
+		lt.waitMarginingReady(lt.dsp)
+	}
+	if targeted[lmtpb.LinkMargin_R_USP_F6] {
+		lt.waitMarginingReady(lt.usp)
+	}
+	// Receiver ports and lanes initialization (only for targeted receivers).
 	for i := range lt.allRx {
-		lt.allRx[i] = createReceiver(lt, lmtpb.LinkMargin_ReceiverEnum(i), val)
+		if targeted[i] {
+			lt.allRx[i] = createReceiver(lt, lmtpb.LinkMargin_ReceiverEnum(i), val)
+		}
 	}
 
 	// Enlists the test specs from config.
+	var skipped [ReceiverEnumSize]bool
 	for _, spec := range cfg.GetTestSpecs() {
 		if spec.GetReceiver() == lmtpb.LinkMargin_R_BROADCAST0 ||
 			spec.GetReceiver() == lmtpb.LinkMargin_R_RESERVED {
 			log.Warningf("%s: Illegal test_specs receiver: %s. The test_spec is ignored.",
 				linkRepr(lt.usp.dev, spec.GetReceiver()), spec.GetReceiver().String())
+			continue
+		}
+		if spec.GetAspect() != lmtpb.LinkMargin_M_VOLTAGE &&
+			spec.GetAspect() != lmtpb.LinkMargin_M_TIMING {
+			log.Warningf("%s: The test_spec is missing the aspect (T or V). The test_spec is ignored.",
+				linkRepr(lt.usp.dev, spec.GetReceiver()))
 			continue
 		}
 
@@ -67,15 +99,15 @@ func (lt *linktest) marginLink() error {
 				linkRepr(lt.usp.dev, spec.GetReceiver()), spec.GetReceiver().String())
 			continue
 		}
-
-		rxpt.testReady = true
-		if spec.GetAspect() != lmtpb.LinkMargin_M_VOLTAGE &&
-			spec.GetAspect() != lmtpb.LinkMargin_M_TIMING {
-			log.Warningf("%s: The test_spec is missing the aspect (T or V). The test_spec is ignored.",
-				linkRepr(lt.usp.dev, spec.GetReceiver()))
-			rxpt.testReady = false
+		if !rxpt.port.isLMRReady() {
+			if !skipped[rxpt.rec] {
+				skipped[rxpt.rec] = true
+				lt.skipUnreadyReceiver(rxpt)
+			}
 			continue
 		}
+
+		rxpt.testReady = true
 		for n, lane := range rxpt.lanes {
 			if len(spec.GetLaneNumber()) != 0 && !slices.Contains(spec.GetLaneNumber(), uint32(n)) {
 				continue
@@ -125,7 +157,7 @@ func (lt *linktest) marginLink() error {
 
 		// Checks if the link is still at the same width and speed.
 		addr := r.port.pcieCapOffset + pci.ExpLnkSta
-		val := pci.ReadWord(r.port.dev, addr)
+		val := readWord(r.port.dev, addr)
 		width := uint32((val & pci.ExpLnkStaWidthMask) >> LinkStatusWidthPos)
 		gen := uint32(val & pci.ExpLnkStaSpeedMask)
 
@@ -269,19 +301,20 @@ func createReceiver(lt *linktest, rxEnum lmtpb.LinkMargin_ReceiverEnum, dspLnkSt
 	rxpt.hwinfo = "BDF=" + rxpt.port.dev.BDFString() + ";RX=" + strings.TrimPrefix(rxpt.rec.String(), "R_")
 	rxpt.linkwg = lt.wg
 	rxpt.rxwg = new(sync.WaitGroup)
-	rxpt.lanes = make([]*Lane, rxpt.port.width, rxpt.port.width)
-	for i := range rxpt.lanes {
-		rxpt.lanes[i] = new(Lane)
-		rxpt.lanes[i].Init(lt.pb, rxpt.port.dev, i, rxpt.port.lmrAddr,
-			rxpt.rec, rxpt.port.speed, rxpt.rxwg, rxpt.linkwg, rxpt)
-	}
-	// Run lanes in parallel if the receiver lane has independent error sampler.
-	// Guard createReceiver probing on a valid extended-capability offset so ports
-	// lacking LMR (lmrAddr == 0) do not receive config-space writes to standard PCI
-	// headers, BARs, or capabilities here.
+	// Guard lane initialization and probing on a ready port with a valid
+	// extended-capability offset so ports lacking LMR (lmrAddr == 0) or marked
+	// unready do not receive config-space writes to standard PCI headers, BARs,
+	// or capabilities here.
 	// Probing is per-receiver (matching pcilmr), so receivers sharing lt.dsp (A1 and
 	// retimers B2..E5) are probed independently.
-	if len(rxpt.lanes) > 0 && rxpt.port.lmrAddr >= pci.ExtCapStart {
+	if rxpt.port.isLMRReady() && rxpt.port.width > 0 {
+		rxpt.lanes = make([]*Lane, rxpt.port.width)
+		for i := range rxpt.lanes {
+			rxpt.lanes[i] = new(Lane)
+			rxpt.lanes[i].Init(lt.pb, rxpt.port.dev, i, rxpt.port.lmrAddr,
+				rxpt.rec, rxpt.port.speed, rxpt.rxwg, rxpt.linkwg, rxpt)
+		}
+		// Run lanes in parallel if the receiver lane has independent error sampler.
 		var err error
 		if rxpt.parallel, err = rxpt.lanes[0].GetIndErrorSampler(); err != nil &&
 			!errors.Is(err, errTrailingNoCmd) &&
@@ -335,6 +368,110 @@ func isValidPCIeLinkWidth(w uint32) bool {
 	default:
 		return false
 	}
+}
+
+// targetedReceivers returns which valid receivers (1..6) are targeted by at
+// least one TestSpec with a valid aspect.
+func targetedReceivers(specs []*lmtpb.LinkMargin_TestSpec) [ReceiverEnumSize]bool {
+	var targeted [ReceiverEnumSize]bool
+	for _, spec := range specs {
+		rec := spec.GetReceiver()
+		if rec <= lmtpb.LinkMargin_R_BROADCAST0 || rec >= lmtpb.LinkMargin_R_RESERVED {
+			continue
+		}
+		if spec.GetAspect() != lmtpb.LinkMargin_M_VOLTAGE &&
+			spec.GetAspect() != lmtpb.LinkMargin_M_TIMING {
+			continue
+		}
+		targeted[rec] = true
+	}
+	return targeted
+}
+
+// waitMarginingReady verifies that Margining Ready (LMR Port Status bit 0) is
+// Set before any Margining Lane Control register is written, polling up to
+// marginReadyTimeout (100 ms per PCIe 6.4 Section 7.7.10.3, Table 7-114).
+func (lt *linktest) waitMarginingReady(p *port) {
+	if !p.isLMRReady() {
+		return
+	}
+	markNotReady := func(reason string) {
+		p.testReady = false
+		p.notReadySymptom = "pcie-lmr-not-ready"
+		p.notReadyReason = reason
+		log.Errorf("%s: %s", p.dev.BDFString(), reason)
+		full := lt.pb.GetMessage() + fmt.Sprintf("Error: %s: %s | ", p.dev.BDFString(), reason)
+		lt.pb.Message = &full
+	}
+	deadline := time.Now().Add(marginReadyTimeout)
+	for {
+		sts := readWord(p.dev, p.lmrAddr+pci.LMRPortSta)
+		if sts == 0xFFFF {
+			markNotReady(fmt.Sprintf("Margining Port Status read returned 0xFFFF at offset 0x%x", p.lmrAddr+pci.LMRPortSta))
+			return
+		}
+		if sts&pci.LMRPortStaReady != 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			portCap := readWord(p.dev, p.lmrAddr+pci.LMRPortCap)
+			reason := fmt.Sprintf("Margining Ready bit is Clear after %v (LMRPortSta=0x%04x, LMRPortCap=0x%04x)",
+				marginReadyTimeout, sts, portCap)
+			if portCap != 0xFFFF && portCap&pci.LMRPortCapDriverSW != 0 && sts&pci.LMRPortStaSWReady == 0 {
+				reason = fmt.Sprintf("Margining Ready and Margining Software Ready are Clear with Margining uses Driver Software Set after %v (LMRPortSta=0x%04x, LMRPortCap=0x%04x)",
+					marginReadyTimeout, sts, portCap)
+			}
+			markNotReady(reason)
+			return
+		}
+		time.Sleep(marginReadyPollInterval)
+	}
+}
+
+// skipUnreadyReceiver logs a warning, appends to LinkMargin.message, and emits
+// an OCP step error artifact when a targeted receiver's port is not LMR-ready.
+func (lt *linktest) skipUnreadyReceiver(r *receiver) {
+	symptom := r.port.notReadySymptom
+	if symptom == "" {
+		symptom = "pcie-lmr-not-supported"
+	}
+	reason := r.port.notReadyReason
+	if reason == "" {
+		reason = fmt.Sprintf("port lacks LMR capability (lmrAddr=0x%x)", r.port.lmrAddr)
+	}
+	log.Warningf("%s: Skipping receiver: %s.", r.rxRepr(), reason)
+	fullMessage := lt.pb.GetMessage() + fmt.Sprintf("Warning: %s: Skipping receiver: %s | ", r.rxRepr(), reason)
+	lt.pb.Message = &fullMessage
+
+	outputArtifact(&ocppb.OutputArtifact{
+		Artifact: &ocppb.OutputArtifact_TestStepArtifact{
+			TestStepArtifact: &ocppb.TestStepArtifact{
+				Artifact:   &ocppb.TestStepArtifact_TestStepStart{TestStepStart: &ocppb.TestStepStart{Name: "LMT@" + r.hwinfo}},
+				TestStepId: r.hwinfo,
+			},
+		},
+	})
+	outputArtifact(&ocppb.OutputArtifact{
+		Artifact: &ocppb.OutputArtifact_TestStepArtifact{
+			TestStepArtifact: &ocppb.TestStepArtifact{
+				Artifact: &ocppb.TestStepArtifact_Error{
+					Error: &ocppb.Error{
+						Symptom: symptom,
+						Message: fmt.Sprintf("Skipping %s: %s", r.rxRepr(), reason),
+					},
+				},
+				TestStepId: r.hwinfo,
+			},
+		},
+	})
+	outputArtifact(&ocppb.OutputArtifact{
+		Artifact: &ocppb.OutputArtifact_TestStepArtifact{
+			TestStepArtifact: &ocppb.TestStepArtifact{
+				Artifact:   &ocppb.TestStepArtifact_TestStepEnd{TestStepEnd: &ocppb.TestStepEnd{Status: ocppb.TestRunEnd_ERROR}},
+				TestStepId: r.hwinfo,
+			},
+		},
+	})
 }
 
 // diagnoseLanes gathers the results of the lanes that completed margining and outputs the
@@ -465,17 +602,17 @@ func (ln *Lane) GatherResult() *lmtpb.LinkMargin_Lane {
 func (lt *linktest) prepLink() {
 	for _, p := range [2]*port{lt.dsp, lt.usp} {
 		addr := p.pcieCapOffset + pci.ExpLnkCtl
-		val := pci.ReadWord(p.dev, addr)
+		val := readWord(p.dev, addr)
 		p.hawd = (val & pci.ExpLnkCtlHWAutWD) != 0
 		val = val | pci.ExpLnkCtlHWAutWD
 		val = val &^ pci.ExpLnkCtlASPMMask
-		pci.WriteWord(p.dev, addr, val)
+		writeWord(p.dev, addr, val)
 
 		addr = p.pcieCapOffset + pci.ExpLnkCtl2
-		val = pci.ReadWord(p.dev, addr)
+		val = readWord(p.dev, addr)
 		p.hasd = (val & pci.ExpLnkCtl2SpeedDis) != 0
 		val = val | pci.ExpLnkCtl2SpeedDis
-		pci.WriteWord(p.dev, addr, val)
+		writeWord(p.dev, addr, val)
 	}
 }
 
@@ -487,22 +624,22 @@ func (lt *linktest) prepLink() {
 func (lt *linktest) restoreLink() {
 	for _, p := range [2]*port{lt.dsp, lt.usp} {
 		addr := p.pcieCapOffset + pci.ExpLnkCtl
-		val := pci.ReadWord(p.dev, addr)
+		val := readWord(p.dev, addr)
 		if p.hawd {
 			val = val | pci.ExpLnkCtlHWAutWD
 		} else {
 			val = val &^ pci.ExpLnkCtlHWAutWD
 		}
-		pci.WriteWord(p.dev, addr, val)
+		writeWord(p.dev, addr, val)
 
 		addr = p.pcieCapOffset + pci.ExpLnkCtl2
-		val = pci.ReadWord(p.dev, addr)
+		val = readWord(p.dev, addr)
 		if p.hasd {
 			val = val | pci.ExpLnkCtl2SpeedDis
 		} else {
 			val = val &^ pci.ExpLnkCtl2SpeedDis
 		}
-		pci.WriteWord(p.dev, addr, val)
+		writeWord(p.dev, addr, val)
 	}
 }
 
