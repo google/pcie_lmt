@@ -827,6 +827,22 @@ func TestMarginLinksBoundedExp(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeLMR(map[uint32]laneEye{0: {tPos: upTo(1), tNeg: upTo(1)}, 1: {tPos: upTo(1), tNeg: upTo(1)}})
 			f.install(t)
+			fakeRead, fakeWrite := readWord, writeWord
+			readWord = func(dev pci.Dev, addr int32) uint16 {
+				if addr == pci.ExpLnkSta {
+					return 2<<LinkStatusWidthPos | Speed16G
+				}
+				if addr < pci.ExtCapStart {
+					return 0
+				}
+				return fakeRead(dev, addr)
+			}
+			writeWord = func(dev pci.Dev, addr int32, val uint16) {
+				if addr < pci.ExtCapStart {
+					return
+				}
+				fakeWrite(dev, addr, val)
+			}
 			ocp := captureOCP(t)
 			origStart, origEnd, origLts := testRunStart, testRunEnd, lts
 			origScan, origValid, origGetLinks := pciScanDevices, pciDevValid, getLinks
@@ -847,8 +863,8 @@ func TestMarginLinksBoundedExp(t *testing.T) {
 				}},
 			}
 			lt := &linktest{
-				usp:       &port{width: 2, lmrAddr: fakeLMRAddr, speed: 16e9},
-				dsp:       &port{width: 2, lmrAddr: fakeLMRAddr, speed: 16e9},
+				usp:       &port{width: 2, gen: Speed16G, lmrAddr: fakeLMRAddr, speed: 16e9},
+				dsp:       &port{width: 2, gen: Speed16G, lmrAddr: fakeLMRAddr, speed: 16e9},
 				pb:        proto.Clone(cfg).(*lmtpb.LinkMargin),
 				testReady: true,
 				wg:        new(sync.WaitGroup),
@@ -907,5 +923,299 @@ func TestMarginLinksBoundedExp(t *testing.T) {
 				t.Errorf("OCP TestRunEnd = %v, want (ERROR, NOT_APPLICABLE)", gotEnd)
 			}
 		})
+	}
+}
+
+func TestCreateReceiverSkipsUnreadyPort(t *testing.T) {
+	if (*port)(nil).isLMRReady() {
+		t.Error("(*port)(nil).isLMRReady() = true, want false")
+	}
+	testCases := []struct {
+		name string
+		port *port
+	}{
+		{
+			name: "missing LMR capability (lmrAddr=0)",
+			port: &port{width: 8, lmrAddr: 0},
+		},
+		{
+			name: "lmrAddr below ExtCapStart",
+			port: &port{width: 8, lmrAddr: pci.ExtCapStart - 4},
+		},
+		{
+			name: "port marked unready despite valid lmrAddr",
+			port: &port{width: 8, lmrAddr: fakeLMRAddr, notReadyReason: "Margining Ready is Clear"},
+		},
+		{
+			name: "zero width",
+			port: &port{width: 0, lmrAddr: fakeLMRAddr},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origRead, origWrite := readWord, writeWord
+			t.Cleanup(func() { readWord, writeWord = origRead, origWrite })
+			writes := 0
+			writeWord = func(_ pci.Dev, addr int32, val uint16) {
+				writes++
+				t.Errorf("unexpected writeWord(addr=%#x, val=%#x)", addr, val)
+			}
+			readWord = func(_ pci.Dev, addr int32) uint16 {
+				if addr != pci.RegVendorID && addr != pci.RegDeviceID {
+					t.Errorf("unexpected readWord(addr=%#x)", addr)
+				}
+				return 0
+			}
+			lt := &linktest{
+				usp: tc.port,
+				dsp: tc.port,
+				pb:  &lmtpb.LinkMargin{},
+				wg:  new(sync.WaitGroup),
+			}
+			rx := createReceiver(lt, lmtpb.LinkMargin_R_USP_F6, 0)
+			if rx == nil {
+				t.Fatal("createReceiver() = nil, want non-nil receiver")
+			}
+			if writes != 0 {
+				t.Errorf("writes = %d, want 0", writes)
+			}
+			if len(rx.lanes) != 0 {
+				t.Errorf("len(rx.lanes) = %d, want 0", len(rx.lanes))
+			}
+			if rx.parallel {
+				t.Errorf("rx.parallel = true, want false")
+			}
+		})
+	}
+}
+
+func TestMarginLinkSkipsPortWithoutLMR(t *testing.T) {
+	const pcieCapOffset int32 = 0x70
+	f := newFakeLMR(map[uint32]laneEye{
+		0: {
+			tPos: func(s uint16) bool { return s <= 2 },
+			tNeg: func(s uint16) bool { return s <= 2 },
+		},
+	})
+	ocp := captureOCP(t)
+	origRead, origWrite := readWord, writeWord
+	t.Cleanup(func() { readWord, writeWord = origRead, origWrite })
+
+	lnkSta := uint16(1<<LinkStatusWidthPos | Speed16G)
+	writeWord = func(dev pci.Dev, addr int32, val uint16) {
+		if addr < pci.ExtCapStart {
+			if addr != pcieCapOffset+pci.ExpLnkCtl && addr != pcieCapOffset+pci.ExpLnkCtl2 {
+				t.Errorf("unexpected standard config write at addr=%#x val=%#x", addr, val)
+			}
+			return
+		}
+		f.write(dev, addr, val)
+	}
+	readWord = func(dev pci.Dev, addr int32) uint16 {
+		switch addr {
+		case pci.RegVendorID, pci.RegDeviceID, pcieCapOffset + pci.ExpLnkCtl, pcieCapOffset + pci.ExpLnkCtl2:
+			return 0
+		case pcieCapOffset + pci.ExpLnkSta2:
+			return pci.ExpLnkSta2Retimer // Retimer present, but untargeted; must not be created.
+		case pcieCapOffset + pci.ExpLnkSta:
+			return lnkSta
+		default:
+			if addr < pci.ExtCapStart {
+				t.Errorf("unexpected standard config read at addr=%#x", addr)
+				return 0
+			}
+			return f.read(dev, addr)
+		}
+	}
+
+	lt := &linktest{
+		dsp: &port{width: 1, gen: Speed16G, speed: 16e9, pcieCapOffset: pcieCapOffset, lmrAddr: fakeLMRAddr, testReady: true},
+		usp: &port{isUSP: true, width: 1, gen: Speed16G, speed: 16e9, pcieCapOffset: pcieCapOffset, lmrAddr: 0, testReady: false},
+		pb: &lmtpb.LinkMargin{
+			TestSpecs: []*lmtpb.LinkMargin_TestSpec{
+				{
+					Receiver:     lmtpb.LinkMargin_R_USP_F6.Enum(),
+					Aspect:       lmtpb.LinkMargin_M_TIMING.Enum(),
+					TargetOffset: proto.Uint32(1),
+					ErrorLimit:   4,
+					Samples:      1,
+				},
+				{
+					Receiver:     lmtpb.LinkMargin_R_USP_F6.Enum(),
+					Aspect:       lmtpb.LinkMargin_M_VOLTAGE.Enum(),
+					TargetOffset: proto.Uint32(1),
+					ErrorLimit:   4,
+					Samples:      1,
+				},
+				{
+					Receiver:     lmtpb.LinkMargin_R_DSP_A1.Enum(),
+					Aspect:       lmtpb.LinkMargin_M_TIMING.Enum(),
+					TargetOffset: proto.Uint32(1),
+					ErrorLimit:   4,
+					Samples:      1,
+				},
+				{
+					Receiver: lmtpb.LinkMargin_R_DSP_A1.Enum(), // Missing aspect; ignored without dropping valid spec.
+				},
+				{
+					Receiver: lmtpb.LinkMargin_R_BROADCAST0.Enum(),
+					Aspect:   lmtpb.LinkMargin_M_TIMING.Enum(),
+				},
+				{
+					Receiver: lmtpb.LinkMargin_R_RESERVED.Enum(),
+					Aspect:   lmtpb.LinkMargin_M_TIMING.Enum(),
+				},
+			},
+		},
+		wg: new(sync.WaitGroup),
+	}
+
+	if err := lt.marginLink(); err != nil {
+		t.Fatalf("marginLink() = %v, want nil", err)
+	}
+
+	if got := strings.Count(lt.pb.GetMessage(), "Skipping receiver"); got != 1 {
+		t.Errorf("Skipping receiver count in message = %d, want 1; msg=%q", got, lt.pb.GetMessage())
+	}
+	const wantDefaultReason = "port lacks LMR capability (lmrAddr=0x0)"
+	if !strings.Contains(lt.pb.GetMessage(), wantDefaultReason) {
+		t.Errorf("message = %q, want substring %q", lt.pb.GetMessage(), wantDefaultReason)
+	}
+	if len(lt.pb.GetReceiverLanes()) != 1 || lt.pb.GetReceiverLanes()[0].GetReceiver() != lmtpb.LinkMargin_R_DSP_A1 {
+		t.Errorf("ReceiverLanes = %v, want 1 lane for R_DSP_A1", lt.pb.GetReceiverLanes())
+	}
+	uspHWInfo := lt.allRx[lmtpb.LinkMargin_R_USP_F6].hwinfo
+	var lmrErrStepStartCount, lmrErrCount, lmrErrStepEndCount int
+	for _, line := range strings.Split(strings.TrimSpace(ocp()), "\n") {
+		if line == "" {
+			continue
+		}
+		arti := &ocppb.OutputArtifact{}
+		if err := protojson.Unmarshal([]byte(line), arti); err != nil {
+			t.Fatalf("protojson.Unmarshal(%q) failed: %v", line, err)
+		}
+		step := arti.GetTestStepArtifact()
+		if step.GetTestStepId() == uspHWInfo && step.GetTestStepStart().GetName() == "LMT@"+uspHWInfo {
+			lmrErrStepStartCount++
+		}
+		if errPb := step.GetError(); errPb.GetSymptom() == "pcie-lmr-not-supported" && strings.Contains(errPb.GetMessage(), wantDefaultReason) {
+			lmrErrCount++
+		}
+		if step.GetTestStepEnd().GetStatus() == ocppb.TestRunEnd_ERROR {
+			lmrErrStepEndCount++
+		}
+	}
+	if lmrErrStepStartCount != 1 {
+		t.Errorf("skipped USP TestStepStart count = %d, want 1", lmrErrStepStartCount)
+	}
+	if lmrErrCount != 1 {
+		t.Errorf("pcie-lmr-not-supported OCP error count = %d, want 1", lmrErrCount)
+	}
+	if lmrErrStepEndCount != 1 {
+		t.Errorf("TestRunEnd_ERROR step end count = %d, want 1", lmrErrStepEndCount)
+	}
+	if lt.allRx[lmtpb.LinkMargin_R_RTU_B2] != nil {
+		t.Errorf("untargeted present receiver R_RTU_B2 was created: %+v", lt.allRx[lmtpb.LinkMargin_R_RTU_B2])
+	}
+	if strings.Contains(lt.pb.GetMessage(), "Link width/speed changed") {
+		t.Errorf("unexpected width/speed change in message: %q", lt.pb.GetMessage())
+	}
+}
+
+func TestPrepAndRestoreLink(t *testing.T) {
+	origRead, origWrite := readWord, writeWord
+	t.Cleanup(func() { readWord, writeWord = origRead, origWrite })
+	const dspCap, uspCap int32 = 0x40, 0x70
+	regs := map[int32]uint16{
+		dspCap + pci.ExpLnkCtl:  0x0008 | pci.ExpLnkCtlASPMMask,
+		dspCap + pci.ExpLnkCtl2: 0x0004,
+		dspCap + pci.ExpLnkSta:  1<<LinkStatusWidthPos | Speed16G,
+		uspCap + pci.ExpLnkCtl:  0x0008 | pci.ExpLnkCtlHWAutWD | pci.ExpLnkCtlASPMMask,
+		uspCap + pci.ExpLnkCtl2: 0x0004 | pci.ExpLnkCtl2SpeedDis,
+		uspCap + pci.ExpLnkSta:  1<<LinkStatusWidthPos | Speed16G,
+	}
+	readWord = func(_ pci.Dev, addr int32) uint16 { return regs[addr] }
+	writeWord = func(_ pci.Dev, addr int32, val uint16) { regs[addr] = val }
+
+	lt := &linktest{
+		dsp: &port{width: 1, maxWidth: 1, gen: Speed16G, speed: 16e9, pcieCapOffset: dspCap, lmrAddr: fakeLMRAddr, testReady: true},
+		usp: &port{isUSP: true, width: 1, maxWidth: 1, gen: Speed16G, speed: 16e9, pcieCapOffset: uspCap, lmrAddr: fakeLMRAddr, testReady: true},
+		pb:  &lmtpb.LinkMargin{},
+	}
+	lt.prepLink()
+	if lt.dsp.hawd || lt.dsp.hasd || !lt.usp.hawd || !lt.usp.hasd {
+		t.Fatalf("saved flags dsp=(%t,%t) usp=(%t,%t), want (false,false) (true,true)",
+			lt.dsp.hawd, lt.dsp.hasd, lt.usp.hawd, lt.usp.hasd)
+	}
+	for _, want := range []struct {
+		addr int32
+		val  uint16
+	}{
+		{dspCap + pci.ExpLnkCtl, 0x0008 | pci.ExpLnkCtlHWAutWD},
+		{dspCap + pci.ExpLnkCtl2, 0x0004 | pci.ExpLnkCtl2SpeedDis},
+		{uspCap + pci.ExpLnkCtl, 0x0008 | pci.ExpLnkCtlHWAutWD},
+		{uspCap + pci.ExpLnkCtl2, 0x0004 | pci.ExpLnkCtl2SpeedDis},
+	} {
+		if regs[want.addr] != want.val {
+			t.Errorf("after prepLink regs[%#x] = %#04x, want %#04x", want.addr, regs[want.addr], want.val)
+		}
+		regs[want.addr] |= 0x0010 // Ensure restoreLink reads-modifies-writes rather than overwriting.
+	}
+	lt.restoreLink()
+	for _, want := range []struct {
+		addr int32
+		val  uint16
+	}{
+		{dspCap + pci.ExpLnkCtl, 0x0018},
+		{dspCap + pci.ExpLnkCtl2, 0x0014},
+		{uspCap + pci.ExpLnkCtl, 0x0018 | pci.ExpLnkCtlHWAutWD},
+		{uspCap + pci.ExpLnkCtl2, 0x0014 | pci.ExpLnkCtl2SpeedDis},
+	} {
+		if regs[want.addr] != want.val {
+			t.Errorf("after restoreLink regs[%#x] = %#04x, want %#04x", want.addr, regs[want.addr], want.val)
+		}
+	}
+}
+
+func TestTargetedReceivers(t *testing.T) {
+	got := targetedReceivers([]*lmtpb.LinkMargin_TestSpec{
+		{Receiver: lmtpb.LinkMargin_R_BROADCAST0.Enum(), Aspect: lmtpb.LinkMargin_M_TIMING.Enum()},
+		{Receiver: lmtpb.LinkMargin_R_RESERVED.Enum(), Aspect: lmtpb.LinkMargin_M_VOLTAGE.Enum()},
+		{Receiver: lmtpb.LinkMargin_R_RTU_B2.Enum()}, // Missing aspect.
+		{Receiver: lmtpb.LinkMargin_R_DSP_A1.Enum(), Aspect: lmtpb.LinkMargin_M_TIMING.Enum()},
+		{Receiver: lmtpb.LinkMargin_R_USP_F6.Enum(), Aspect: lmtpb.LinkMargin_M_VOLTAGE.Enum()},
+	})
+	var want [ReceiverEnumSize]bool
+	want[lmtpb.LinkMargin_R_DSP_A1] = true
+	want[lmtpb.LinkMargin_R_USP_F6] = true
+	if got != want {
+		t.Errorf("targetedReceivers() = %v, want %v", got, want)
+	}
+}
+
+func TestSkipUnreadyReceiverCustomReason(t *testing.T) {
+	ocp := captureOCP(t)
+	lt := &linktest{pb: &lmtpb.LinkMargin{}}
+	r := &receiver{
+		rec:    lmtpb.LinkMargin_R_USP_F6,
+		hwinfo: fakeHWInfo,
+		port:   &port{notReadySymptom: "custom-symptom", notReadyReason: "custom reason"},
+	}
+	lt.skipUnreadyReceiver(r)
+	if !strings.Contains(lt.pb.GetMessage(), "custom reason") || strings.Contains(lt.pb.GetMessage(), "port lacks LMR capability") {
+		t.Errorf("message = %q, want custom reason without default fallback", lt.pb.GetMessage())
+	}
+	var gotErr bool
+	for _, line := range strings.Split(strings.TrimSpace(ocp()), "\n") {
+		arti := &ocppb.OutputArtifact{}
+		if err := protojson.Unmarshal([]byte(line), arti); err != nil {
+			t.Fatalf("protojson.Unmarshal(%q) failed: %v", line, err)
+		}
+		if errPb := arti.GetTestStepArtifact().GetError(); errPb.GetSymptom() == "custom-symptom" && strings.Contains(errPb.GetMessage(), "custom reason") {
+			gotErr = true
+		}
+	}
+	if !gotErr {
+		t.Errorf("missing custom-symptom OCP error in %s", ocp())
 	}
 }
