@@ -1594,6 +1594,7 @@ func TestRetrainHandshake(t *testing.T) {
 		return &Linktest{
 			uspPCIeCapOffset:         uspCap,
 			dspPCIeCapOffset:         dspCap,
+			initialSpeed:             lnkStaSpeedGen5,
 			reenableWaitAfterDisable: 1 * time.Millisecond,
 			linkStatusPollInterval:   1 * time.Millisecond,
 			linkUpTimeout:            100 * time.Millisecond,
@@ -2448,6 +2449,7 @@ func newSpeedStepLinktest(steps ...int32) *Linktest {
 	return &Linktest{
 		uspPCIeCapOffset:       fakeUspCap,
 		dspPCIeCapOffset:       fakeDspCap,
+		initialSpeed:           5,
 		linkStatusPollInterval: 1 * time.Millisecond,
 		linkUpTimeout:          100 * time.Millisecond,
 		// Large, so that an accidental pollLinkUp settle sleep is caught by the elapsed time checks.
@@ -2639,6 +2641,7 @@ func TestSpeedStep(t *testing.T) {
 		f.speed = 4 // Downtrained at Gen4 while Link Control 2 still targets Gen5 (0x0025).
 		f.refuse = map[uint16]bool{3: true}
 		lt := newSpeedStepLinktest(1, 3, 5)
+		lt.initialSpeed = 4
 		err := lt.speedStep()
 		if err != nil && strings.Contains(err.Error(), "failed to restore the link speed") {
 			t.Errorf("speedStep() error = %v, want restore to accept Gen5 >= startSpeed Gen4", err)
@@ -3335,6 +3338,7 @@ func TestRetrainWithEQCachesSecPCIeCap(t *testing.T) {
 	lt := &Linktest{
 		uspPCIeCapOffset:       uspCap,
 		dspPCIeCapOffset:       dspCap,
+		initialSpeed:           5,
 		linkStatusPollInterval: time.Millisecond,
 		linkUpTimeout:          100 * time.Millisecond,
 		Cfg:                    &pb.LinkTrain{UspBdf: proto.String("0000:11:00.0"), DspBdf: proto.String("0000:10:01.1")},
@@ -4974,4 +4978,310 @@ func TestSpeedStepCXLGuard(t *testing.T) {
 			assertNoWrites(t, f)
 		})
 	})
+}
+
+func TestTrainLoopRetainsInitialSpeedOnRetrain(t *testing.T) {
+	tests := []struct {
+		name    string
+		method  pb.LinkTrain_Method
+		hasLBNC bool
+	}{
+		{name: "retrain_default_lbnc", method: pb.LinkTrain_M_RETRAIN_DEFAULT, hasLBNC: true},
+		{name: "retrain_default_no_lbnc", method: pb.LinkTrain_M_RETRAIN_DEFAULT, hasLBNC: false},
+		{name: "retrain_with_eq_lbnc", method: pb.LinkTrain_M_RETRAIN_WITH_EQ, hasLBNC: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newOCPTestLink(t)
+			f.secCapOffset = fakeSecCap
+			if tc.hasLBNC {
+				f.dspLnkCap = pci.ExpLnkCapLBNC
+			}
+
+			speed := uint16(5)
+			bwmgmt := false
+			retrains := 0
+			postReads := 0
+			origRead, origWrite := pciReadWord, pciWriteWord
+			pciWriteWord = func(d pci.Dev, addr int32, val uint16) {
+				if addr == fakeDspCap+pci.ExpLnkSta && val&pci.ExpLnkStaBWMgmt != 0 {
+					bwmgmt = false
+					return
+				}
+				if addr == fakeDspCap+pci.ExpLnkCtl && val&pci.ExpLnkCtlRetrain != 0 {
+					retrains++
+					postReads = 0
+					speed = 4
+					bwmgmt = tc.hasLBNC
+					return
+				}
+				origWrite(d, addr, val)
+			}
+			pciReadWord = func(d pci.Dev, addr int32) uint16 {
+				switch addr {
+				case fakeDspCap + pci.ExpLnkSta:
+					if retrains == 2 {
+						postReads++
+						// Stay at Gen4 for 4 reads so an early polling exit (1 poll + 1 check read)
+						// still observes Gen4 and fails the post-iteration speed check.
+						if postReads >= 5 {
+							speed = 5
+						}
+					}
+					sta := pci.ExpLnkStaDLActive | speed
+					if bwmgmt {
+						sta |= pci.ExpLnkStaBWMgmt
+					}
+					return sta
+				case fakeUspCap + pci.ExpLnkSta:
+					return pci.ExpLnkStaDLActive | speed
+				default:
+					return origRead(d, addr)
+				}
+			}
+
+			lt := &Linktest{
+				uspPCIeCapOffset:       fakeUspCap,
+				dspPCIeCapOffset:       fakeDspCap,
+				linkStatusPollInterval: time.Millisecond,
+				linkUpTimeout:          50 * time.Millisecond,
+				linkUpStableDelay:      time.Millisecond,
+				chks:                   []*pb.LinkTrain_PciConfigField{newSpeedCheckField(pb.LinkTrain_PciConfigField_S_CHECK)},
+				Cfg: &pb.LinkTrain{
+					UspBdf:     proto.String("0000:02:00.0"),
+					DspBdf:     proto.String("0000:01:01.0"),
+					Method:     tc.method,
+					Iterations: 2,
+					Continue:   proto.Bool(true),
+				},
+			}
+			trainLoop(t.Context(), lt)
+			if lt.Pass || lt.Cfg.GetPassCount() != 1 || lt.Cfg.GetFailCount() != 1 || retrains != 2 || postReads < 5 {
+				t.Errorf("trainLoop(%s, hasLBNC=%v): pass=%v passCount=%d failCount=%d retrains=%d postReads=%d, want false/1/1/2/>=5",
+					tc.method, tc.hasLBNC, lt.Pass, lt.Cfg.GetPassCount(), lt.Cfg.GetFailCount(), retrains, postReads)
+			}
+		})
+	}
+}
+
+func TestTrainLoopRetainsInitialSpeedOnReenable(t *testing.T) {
+	newOCPTestLink(t)
+	lnkctl := uint16(0x0040)
+	disabled := false
+	reenables := 0
+	postReads := 0
+	speed := uint16(5)
+	origRead, origWrite := pciReadWord, pciWriteWord
+	pciWriteWord = func(d pci.Dev, addr int32, val uint16) {
+		if addr == fakeDspCap+pci.ExpLnkCtl {
+			lnkctl = val
+			nowDisabled := val&pci.ExpLnkCtlDisable != 0
+			if disabled && !nowDisabled {
+				reenables++
+				postReads = 0
+				speed = 4
+			}
+			disabled = nowDisabled
+			return
+		}
+		origWrite(d, addr, val)
+	}
+	pciReadWord = func(d pci.Dev, addr int32) uint16 {
+		switch addr {
+		case fakeDspCap + pci.ExpLnkCtl:
+			return lnkctl
+		case fakeDspCap + pci.ExpLnkSta:
+			if disabled {
+				return 0
+			}
+			if reenables == 2 {
+				postReads++
+				// Stay at Gen4 for 4 reads so an early polling exit (1 poll + 1 check read)
+				// still observes Gen4 and fails the post-iteration speed check.
+				if postReads >= 5 {
+					speed = 5
+				}
+			}
+			return pci.ExpLnkStaDLActive | speed
+		case fakeUspCap + pci.ExpLnkSta:
+			if disabled {
+				return lnkdownUspLnkSta
+			}
+			return pci.ExpLnkStaDLActive | speed
+		default:
+			return origRead(d, addr)
+		}
+	}
+
+	lt := &Linktest{
+		uspPCIeCapOffset:         fakeUspCap,
+		dspPCIeCapOffset:         fakeDspCap,
+		reenableWaitAfterDisable: time.Millisecond,
+		linkStatusPollInterval:   time.Millisecond,
+		linkUpTimeout:            50 * time.Millisecond,
+		linkUpStableDelay:        time.Millisecond,
+		linkDownTimeout:          50 * time.Millisecond,
+		chks:                     []*pb.LinkTrain_PciConfigField{newSpeedCheckField(pb.LinkTrain_PciConfigField_S_CHECK)},
+		Cfg: &pb.LinkTrain{
+			UspBdf:     proto.String("0000:02:00.0"),
+			DspBdf:     proto.String("0000:01:01.0"),
+			Method:     pb.LinkTrain_M_REENABLE,
+			Iterations: 2,
+			Continue:   proto.Bool(true),
+		},
+	}
+	trainLoop(t.Context(), lt)
+	if lt.Pass || lt.Cfg.GetPassCount() != 1 || lt.Cfg.GetFailCount() != 1 || reenables != 2 || postReads < 5 {
+		t.Errorf("trainLoop(M_REENABLE): pass=%v passCount=%d failCount=%d reenables=%d postReads=%d, want false/1/1/2/>=5",
+			lt.Pass, lt.Cfg.GetPassCount(), lt.Cfg.GetFailCount(), reenables, postReads)
+	}
+}
+
+func TestTrainLoopRetainsInitialSpeedOnSBR(t *testing.T) {
+	origTeardown := Teardownwait
+	Teardownwait = time.Millisecond
+	t.Cleanup(func() { Teardownwait = origTeardown })
+
+	tests := []struct {
+		name        string
+		secondSpeed uint16
+		wantPass    int32
+		wantFail    int32
+	}{
+		{name: "stays_downgraded", secondSpeed: 4, wantPass: 0, wantFail: 2},
+		{name: "recovers_to_initial_speed", secondSpeed: 5, wantPass: 1, wantFail: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			newOCPTestLink(t)
+			bridgeCtl := uint16(0)
+			resets := 0
+			speed := uint16(5)
+			origRead, origWrite := pciReadWord, pciWriteWord
+			pciWriteWord = func(d pci.Dev, addr int32, val uint16) {
+				if addr == pci.RegBridgeCtl {
+					if bridgeCtl&pci.BridgeCtlBusReset != 0 && val&pci.BridgeCtlBusReset == 0 {
+						resets++
+						speed = tc.secondSpeed
+						if resets == 1 {
+							speed = 4
+						}
+					}
+					bridgeCtl = val
+					return
+				}
+				origWrite(d, addr, val)
+			}
+			pciReadWord = func(d pci.Dev, addr int32) uint16 {
+				switch addr {
+				case pci.RegBridgeCtl:
+					return bridgeCtl
+				case fakeDspCap + pci.ExpLnkSta, fakeUspCap + pci.ExpLnkSta:
+					return pci.ExpLnkStaDLActive | speed
+				default:
+					return origRead(d, addr)
+				}
+			}
+
+			// Omit chks so secondaryBusReset must enforce the initial Gen5 speed directly.
+			lt := &Linktest{
+				uspPCIeCapOffset: fakeUspCap,
+				dspPCIeCapOffset: fakeDspCap,
+				sbrWaitTrainTime: time.Millisecond,
+				Cfg: &pb.LinkTrain{
+					UspBdf:     proto.String("0000:02:00.0"),
+					DspBdf:     proto.String("0000:01:01.0"),
+					Method:     pb.LinkTrain_M_SBR,
+					Iterations: 2,
+					Continue:   proto.Bool(true),
+				},
+			}
+			trainLoop(t.Context(), lt)
+			if lt.Pass || lt.Cfg.GetPassCount() != tc.wantPass || lt.Cfg.GetFailCount() != tc.wantFail || resets != 2 {
+				t.Errorf("trainLoop(M_SBR, secondSpeed=%d): pass=%v passCount=%d failCount=%d resets=%d, want false/%d/%d/2",
+					tc.secondSpeed, lt.Pass, lt.Cfg.GetPassCount(), lt.Cfg.GetFailCount(), resets, tc.wantPass, tc.wantFail)
+			}
+		})
+	}
+}
+
+func TestTrainLoopSpeedStepRestoresInitialSpeed(t *testing.T) {
+	f, _ := newOCPTestLink(t)
+	f.refuse = map[uint16]bool{5: true}
+	step3Writes := 0
+	origWrite := pciWriteWord
+	pciWriteWord = func(d pci.Dev, addr int32, val uint16) {
+		if addr == fakeDspCap+pci.ExpLnkCtl2 && val&pci.ExpLnkCtl2TargetSpeedMask == 3 {
+			step3Writes++
+			if step3Writes == 2 {
+				f.refuse[5] = false
+			}
+		}
+		origWrite(d, addr, val)
+	}
+
+	lt := newSpeedStepLinktest(3, 4)
+	lt.Cfg.Iterations = 2
+	lt.Cfg.Continue = proto.Bool(true)
+	lt.linkUpTimeout = 20 * time.Millisecond
+	lt.speedStepTimeout = 20 * time.Millisecond
+	trainLoop(t.Context(), lt)
+	if lt.Pass || lt.Cfg.GetPassCount() != 1 || lt.Cfg.GetFailCount() != 1 || f.speed != 5 {
+		t.Errorf("trainLoop(M_SPEED_STEP [3,4]): pass=%v passCount=%d failCount=%d speed=%d, want false/1/1/5",
+			lt.Pass, lt.Cfg.GetPassCount(), lt.Cfg.GetFailCount(), f.speed)
+	}
+}
+
+func TestTrainLoopSpeedStepValidatesFirstStepAgainstLiveSpeed(t *testing.T) {
+	f, _ := newOCPTestLink(t)
+	f.refuse = map[uint16]bool{5: true}
+
+	lt := newSpeedStepLinktest(4, 5)
+	lt.Cfg.Iterations = 2
+	lt.Cfg.Continue = proto.Bool(true)
+	lt.linkUpTimeout = 20 * time.Millisecond
+	lt.speedStepTimeout = 20 * time.Millisecond
+	trainLoop(t.Context(), lt)
+	// Iteration 0 performs 3 retrains (step 4, refused step 5, refused restore to 5).
+	// Iteration 1 starts at Gen4 and must reject step 4 without retraining.
+	if lt.Pass || lt.Cfg.GetPassCount() != 0 || lt.Cfg.GetFailCount() != 2 || f.retrains != 3 {
+		t.Errorf("trainLoop(M_SPEED_STEP [4,5]): pass=%v passCount=%d failCount=%d retrains=%d, want false/0/2/3",
+			lt.Pass, lt.Cfg.GetPassCount(), lt.Cfg.GetFailCount(), f.retrains)
+	}
+}
+
+func TestTrainLoopInitialSpeedReadFailure(t *testing.T) {
+	tests := []struct {
+		name        string
+		down        bool
+		constDsp    uint16
+		wantVerdict string
+		wantFail    int32
+	}{
+		{name: "link_down", down: true, wantVerdict: deviceUnresponsiveVerdict, wantFail: 0},
+		{name: "stuck_in_training", constDsp: pci.ExpLnkStaDLActive | pci.ExpLnkStaTrain | 5, wantVerdict: "ltt-initial-checking-failed", wantFail: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, ocpPath := newCTOFakeLink(t)
+			f.down = tc.down
+			f.constDsp = tc.constDsp
+			lt := newCTOLT(1, false)
+			// Distinct from Gen5 in stuck_in_training; trainLoop must reset it on entry.
+			lt.initialSpeed = 3
+			lt.linkUpTimeout = 10 * time.Millisecond
+			trainLoop(t.Context(), lt)
+
+			gotVerdict := ""
+			for _, a := range parseOCPArtifacts(t, ocpPath) {
+				if a.TestStepArtifact.Diagnosis.Verdict != "" {
+					gotVerdict = a.TestStepArtifact.Diagnosis.Verdict
+				}
+			}
+			if lt.Pass || lt.Cfg.GetFailCount() != tc.wantFail || f.retrains != 0 || len(f.devCtl2Writes) != 0 || lt.initialSpeed != 0 || gotVerdict != tc.wantVerdict {
+				t.Errorf("trainLoop(down=%v, constDsp=0x%04x): pass=%v fail=%d retrains=%d devCtl2Writes=%v initialSpeed=%d verdict=%q, want false/%d/0/[]/0/%q",
+					tc.down, tc.constDsp, lt.Pass, lt.Cfg.GetFailCount(), f.retrains, f.devCtl2Writes, lt.initialSpeed, gotVerdict, tc.wantFail, tc.wantVerdict)
+			}
+		})
+	}
 }
